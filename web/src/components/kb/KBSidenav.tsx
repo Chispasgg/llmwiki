@@ -181,6 +181,9 @@ interface KBSidenavProps {
   onCreatePage?: () => void;
   buzonViewActive: boolean;
   onBuzonToggle: () => void;
+  proposalsViewActive: boolean;
+  onProposalsToggle: () => void;
+  curationPendingCount: number;
 }
 
 export function KBSidenav({
@@ -214,6 +217,9 @@ export function KBSidenav({
   onCreatePage,
   buzonViewActive,
   onBuzonToggle,
+  proposalsViewActive,
+  onProposalsToggle,
+  curationPendingCount,
 }: KBSidenavProps) {
   const router = useRouter();
   const { branding } = useBranding();
@@ -818,6 +824,28 @@ export function KBSidenav({
           >
             <Inbox className="size-3.5" />
             <span className="flex-1 text-left">Buzón</span>
+          </button>
+        )}
+        {/* Propuestas de curación — solo en hosted */}
+        {process.env.NEXT_PUBLIC_MODE !== "local" && (
+          <button
+            onClick={onProposalsToggle}
+            aria-pressed={proposalsViewActive}
+            aria-label="Ver propuestas de curación"
+            className={cn(
+              "flex items-center gap-2 w-full px-2.5 py-2 text-[13px] rounded-md transition-colors cursor-pointer",
+              proposalsViewActive
+                ? "bg-accent text-foreground font-medium"
+                : "text-muted-foreground hover:text-foreground hover:bg-accent",
+            )}
+          >
+            <span className="size-3.5 text-[11px] font-bold leading-none select-none">✦</span>
+            <span className="flex-1 text-left">Propuestas</span>
+            {curationPendingCount > 0 && (
+              <span className="inline-flex items-center justify-center rounded-full bg-amber-500 text-white text-[10px] font-bold min-w-[16px] h-4 px-1 leading-none">
+                {curationPendingCount}
+              </span>
+            )}
           </button>
         )}
       </div>

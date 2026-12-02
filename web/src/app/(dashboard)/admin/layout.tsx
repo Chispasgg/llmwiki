@@ -19,6 +19,7 @@ const NAV_LINKS = [
   { href: "/admin/branding", label: "Marca" },
   { href: "/admin/chat", label: "Chat" },
   { href: "/admin/embeddings", label: "Embeddings" },
+  { href: "/admin/curator", label: "Curador" },
 ];
 
 export default function AdminLayout({
