@@ -6,6 +6,8 @@ temporal (tmp_path de pytest) o con los ficheros reales del repo.
 
 from pathlib import Path
 
+import pytest
+
 from curator.prompt import compose_prompt
 
 # Ruta al directorio de config del curador dentro del repo llmwiki/, derivada
@@ -83,6 +85,49 @@ def test_empty_optimizations_treated_as_no_optimizations(tmp_path: Path):
     _, version_empty_file = compose_prompt(str(tmp_path))
 
     assert version_no_file == version_empty_file
+
+
+# ---------------------------------------------------------------------------
+# Cobertura extra: optimizations solo-comentario HTML cae a base solo
+# ---------------------------------------------------------------------------
+
+
+def test_comment_only_optimizations_treated_as_no_optimizations(tmp_path: Path):
+    """Un optimizations.md con solo bloques HTML <!-- ... --> no altera el hash.
+
+    Nombre del cambio en producción que lo haría fallar: no eliminar los
+    comentarios HTML antes de decidir si las optimizaciones tienen contenido,
+    haciendo que el comentario se concatene al prompt y contamine el hash.
+    """
+    base = tmp_path / "prompt.base.md"
+    base.write_text("BASE CONTENT\n")
+    _, version_base_only = compose_prompt(str(tmp_path))
+
+    opts = tmp_path / "optimizations.md"
+    # Simula el formato real del fichero: todo el contenido dentro de <!-- -->
+    opts.write_text("<!--\n# Titulo de cabecera\nTexto explicativo.\n-->\n")
+    system_text, version_comment_only = compose_prompt(str(tmp_path))
+
+    # El hash no cambia respecto a no tener fichero
+    assert version_base_only == version_comment_only
+    # El texto del comentario no llega al LLM
+    assert "<!--" not in system_text
+    assert "Titulo de cabecera" not in system_text
+
+
+# ---------------------------------------------------------------------------
+# Cobertura extra: base ausente lanza FileNotFoundError explícito
+# ---------------------------------------------------------------------------
+
+
+def test_missing_base_raises_file_not_found(tmp_path: Path):
+    """Si prompt.base.md no existe, compose_prompt lanza FileNotFoundError.
+
+    Nombre del cambio en producción que lo haría fallar: capturar o silenciar
+    el error de apertura en lugar de propagarlo al llamador.
+    """
+    with pytest.raises(FileNotFoundError):
+        compose_prompt(str(tmp_path))
 
 
 # ---------------------------------------------------------------------------
