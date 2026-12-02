@@ -6,17 +6,21 @@ Pool and request are mocked; user_id is injected directly (bypassing Depends).
 Pattern follows tests/test_images_endpoint.py and tests/unit/test_superadmin_chat.py.
 
 Access-control strategy:
-- For editor+ endpoints, pool.fetchrow.side_effect controls the call sequence:
+- _require_kb_editor does a single fetchrow that returns {id, has_access}:
+    None          → 404 (KB not found)
+    has_access=False → 403 (KB exists, user lacks editor+)
+    has_access=True  → allow
+- fetchrow call order for editor+ endpoints:
     1. get_proposal (if applicable) — returns proposal row
-    2. _is_superadmin — returns None (not superadmin) or {"role": "superadmin"}
-    3. KB access check — returns None (no access) or {"id": kb_id}
-    4. set_status / set_watermark — returns updated row or via execute
+    2. is_superadmin (from deps) — returns None (not SA) or {"role": "superadmin"}
+    3. KB access check — returns _kb_row(has_access=True/False) or None
+    4. set_status / watermark update — only if access granted
 - For superadmin endpoints, require_superadmin dep is tested separately;
   handler is called with _sa already resolved (dep bypassed).
 """
 
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
@@ -74,12 +78,13 @@ def _proposal_row(**overrides):
     return row
 
 
-def _kb_row():
-    return {"id": _KB_ID}
+def _kb_row(has_access: bool = True):
+    """Return a KB access row as _require_kb_editor's new single-query format.
 
-
-def _proposal_updated_row(status: str):
-    return {"id": _PROPOSAL_ID, "status": status}
+    has_access=True  → editor+ access granted
+    has_access=False → KB exists but user lacks editor+ access (→ 403)
+    """
+    return {"id": _KB_ID, "has_access": has_access}
 
 
 # ---------------------------------------------------------------------------
@@ -88,17 +93,17 @@ def _proposal_updated_row(status: str):
 
 
 async def test_approve_requires_editor_plus():
-    """approve_proposal raises 403 when user has no editor+ access to the KB.
+    """approve_proposal raises 403 when KB exists but user has no editor+ access.
 
     fetchrow sequence:
       1. get_proposal → returns proposal (exists)
-      2. _is_superadmin → None (regular user)
-      3. KB access check → None (no editor share)
+      2. is_superadmin → None (regular user)
+      3. KB access check → {has_access: False} (KB exists, no editor share → 403)
     """
     pool = _make_pool(
         _proposal_row(),  # 1. get_proposal
-        None,  # 2. _is_superadmin → not superadmin
-        None,  # 3. KB access check → no editor access
+        None,  # 2. is_superadmin → not superadmin
+        _kb_row(has_access=False),  # 3. KB exists but no editor access
     )
     request = _make_request(pool)
 
@@ -126,13 +131,13 @@ async def test_approve_sets_status_approved():
 
     fetchrow sequence:
       1. get_proposal → returns proposal row
-      2. _is_superadmin → None (regular user with editor share)
-      3. KB access check → returns kb row (has access)
+      2. is_superadmin → None (regular user with editor share)
+      3. KB access check → {has_access: True} → access granted
       4. set_status UPDATE RETURNING → returns {"id": PROPOSAL_ID}
     """
     pool = _make_pool(
         _proposal_row(),  # 1. get_proposal
-        None,  # 2. _is_superadmin → not superadmin
+        None,  # 2. is_superadmin → not superadmin
         _kb_row(),  # 3. KB access check → access granted
         {"id": _PROPOSAL_ID},  # 4. set_status UPDATE RETURNING
     )
@@ -160,13 +165,13 @@ async def test_reject_sets_status_rejected():
 
     fetchrow sequence:
       1. get_proposal → returns proposal row
-      2. _is_superadmin → None (regular user)
-      3. KB access check → returns kb row
+      2. is_superadmin → None (regular user)
+      3. KB access check → access granted
       4. set_status UPDATE RETURNING → returns {"id": PROPOSAL_ID}
     """
     pool = _make_pool(
         _proposal_row(),  # 1. get_proposal
-        None,  # 2. _is_superadmin → not superadmin
+        None,  # 2. is_superadmin → not superadmin
         _kb_row(),  # 3. KB access check → access granted
         {"id": _PROPOSAL_ID},  # 4. set_status UPDATE RETURNING
     )
@@ -182,6 +187,66 @@ async def test_reject_sets_status_rejected():
 
     assert result["status"] == "rejected"
     assert result["id"] == _PROPOSAL_ID
+
+
+# ---------------------------------------------------------------------------
+# curate_backlog — 403 when no editor+ access
+# ---------------------------------------------------------------------------
+
+
+async def test_curate_backlog_requires_editor_plus():
+    """curate_backlog raises 403 when KB exists but user has no editor+ access.
+
+    fetchrow sequence:
+      1. is_superadmin → None (regular user)
+      2. KB access check → {has_access: False} → 403
+    """
+    pool = _make_pool(
+        None,  # 1. is_superadmin → not superadmin
+        _kb_row(has_access=False),  # 2. KB exists but no editor access
+    )
+    request = _make_request(pool)
+
+    from routes.curation import curate_backlog
+
+    with pytest.raises(HTTPException) as exc_info:
+        await curate_backlog(
+            kb_id=UUID(_KB_ID),
+            request=request,
+            user_id=_USER_ID,
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# list_kb_proposals — 403 when no editor+ access
+# ---------------------------------------------------------------------------
+
+
+async def test_list_proposals_requires_editor_plus():
+    """list_kb_proposals raises 403 when KB exists but user has no editor+ access.
+
+    fetchrow sequence:
+      1. is_superadmin → None (regular user)
+      2. KB access check → {has_access: False} → 403
+    """
+    pool = _make_pool(
+        None,  # 1. is_superadmin → not superadmin
+        _kb_row(has_access=False),  # 2. KB exists but no editor access
+    )
+    request = _make_request(pool)
+
+    from routes.curation import list_kb_proposals
+
+    with pytest.raises(HTTPException) as exc_info:
+        await list_kb_proposals(
+            kb_id=UUID(_KB_ID),
+            request=request,
+            user_id=_USER_ID,
+        )
+
+    assert exc_info.value.status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -243,20 +308,57 @@ async def test_settings_does_not_expose_api_key():
 
 
 # ---------------------------------------------------------------------------
+# GET /v1/curator/settings — updated_by UUID object serialized to str
+# ---------------------------------------------------------------------------
+
+
+async def test_settings_updated_by_serialized_as_str():
+    """get_curator_settings serializes updated_by UUID object to str.
+
+    asyncpg returns UUID columns as uuid.UUID objects, not strings.
+    Pydantic response_model validation would fail with a 500 if the handler
+    returns a UUID object when the model expects str | None.
+    The handler must cast before returning.
+    """
+    pool = AsyncMock()
+    pool.fetchrow.return_value = {
+        "enabled": True,
+        "interval_minutes": 120,
+        "provider": "ollama",
+        "model": "llama3.1",
+        "base_url": "http://localhost:11434",
+        "api_key": None,
+        "updated_at": _TS,
+        "updated_by": UUID(_USER_ID),  # UUID object (as returned by asyncpg)
+    }
+    request = _make_request(pool)
+
+    from routes.curation import get_curator_settings
+
+    result = await get_curator_settings(_sa=_USER_ID, request=request)
+
+    assert isinstance(result.get("updated_by"), str), (
+        "updated_by must be serialized as str, not UUID object; "
+        f"got {type(result.get('updated_by'))!r}"
+    )
+    assert result["updated_by"] == _USER_ID
+
+
+# ---------------------------------------------------------------------------
 # POST /v1/kb/{kb_id}/curate-backlog — sets watermark to epoch
 # ---------------------------------------------------------------------------
 
 
 async def test_curate_backlog_sets_watermark_to_epoch():
-    """curate_backlog calls set_watermark with datetime(1970,1,1,utc).
+    """curate_backlog calls reset_watermark with datetime(1970,1,1,utc).
 
     fetchrow sequence:
-      1. _is_superadmin → None (regular user with editor access)
+      1. is_superadmin → None (regular user with editor access)
       2. KB access check → returns kb row
-    pool.execute is called by set_watermark (UPSERT).
+    pool.execute is called by reset_watermark (forced UPSERT).
     """
     pool = _make_pool(
-        None,  # 1. _is_superadmin → not superadmin
+        None,  # 1. is_superadmin → not superadmin
         _kb_row(),  # 2. KB access check → access granted
     )
     request = _make_request(pool)
@@ -272,7 +374,7 @@ async def test_curate_backlog_sets_watermark_to_epoch():
     assert result["queued"] is True
     assert result["kb_id"] == _KB_ID
 
-    # Verify epoch datetime was passed
+    # Verify epoch datetime was passed to reset_watermark
     pool.execute.assert_called_once()
     execute_args = pool.execute.call_args[0]
     # Second positional arg is kb_id, third is the timestamp
@@ -283,39 +385,45 @@ async def test_curate_backlog_sets_watermark_to_epoch():
 
 
 # ---------------------------------------------------------------------------
-# POST /v1/kb/{kb_id}/curate-backlog — bypasses GREATEST so epoch always wins
+# POST /v1/kb/{kb_id}/curate-backlog — behavioral: epoch always wins (no GREATEST)
 # ---------------------------------------------------------------------------
 
 
-async def test_curate_backlog_bypasses_greatest():
-    """curate_backlog uses reset_watermark (no GREATEST) so epoch always wins.
+async def test_curate_backlog_watermark_retrocedes_to_epoch():
+    """curate_backlog retrocedes the watermark to epoch even when currently set to now().
 
-    If set_watermark (GREATEST) were used, a watermark already set to now()
-    would not retrocede to epoch — the backlog would not be re-processed.
-
-    Verifies the SQL executed does NOT contain GREATEST.
+    Patches CurationStore to verify reset_watermark (forced override) is called,
+    not set_watermark (GREATEST), which would not retrocede a watermark
+    already set to now(). This is a behavioral contract test.
 
     fetchrow sequence:
-      1. _is_superadmin → None (regular user with editor access)
+      1. is_superadmin → None (regular user with editor access)
       2. KB access check → returns kb row
     """
     pool = _make_pool(
-        None,  # 1. _is_superadmin → not superadmin
+        None,  # 1. is_superadmin → not superadmin
         _kb_row(),  # 2. KB access check → access granted
     )
     request = _make_request(pool)
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
-    from routes.curation import curate_backlog
+    with patch("routes.curation.CurationStore") as MockStore:
+        mock_store = AsyncMock()
+        MockStore.return_value = mock_store
+        mock_store.reset_watermark = AsyncMock()
+        mock_store.set_watermark = AsyncMock()
 
-    await curate_backlog(
-        kb_id=UUID(_KB_ID),
-        request=request,
-        user_id=_USER_ID,
-    )
+        from routes.curation import curate_backlog
 
-    pool.execute.assert_called_once()
-    execute_sql = pool.execute.call_args[0][0]
-    assert "GREATEST" not in execute_sql, (
-        "curate_backlog must use reset_watermark (no GREATEST) so epoch always wins; "
-        f"got SQL: {execute_sql!r}"
-    )
+        result = await curate_backlog(
+            kb_id=UUID(_KB_ID),
+            request=request,
+            user_id=_USER_ID,
+        )
+
+    # reset_watermark (forced, no GREATEST) must be called with epoch
+    mock_store.reset_watermark.assert_called_once_with(_KB_ID, epoch)
+    # set_watermark (GREATEST) must NOT be called — it would not retrocede the watermark
+    mock_store.set_watermark.assert_not_called()
+    assert result["kb_id"] == _KB_ID
+    assert result["queued"] is True

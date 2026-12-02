@@ -22,7 +22,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from config import settings
-from deps import _is_superadmin, get_user_id
+from deps import is_superadmin, get_user_id
 from services.chat_prompt import DEFAULT_CHAT_SYSTEM_PROMPT
 from services.chat_config import resolve_chat_config
 from services.chat_provider import (
@@ -190,7 +190,7 @@ async def kb_chat(
     if not cfg["enabled"]:
         return {"enabled": False}
 
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
 
     # Control de acceso a la KB
     await _assert_kb_access(pool, kb_id, user_id, is_sa)

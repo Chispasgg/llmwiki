@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
 
 from config import settings
-from deps import get_user_id, _is_superadmin
+from deps import get_user_id, is_superadmin
 from services.embeddings import embed_texts
 from services.search import cosine, rrf_fuse, dedupe_by_doc, access_clause
 
@@ -46,7 +46,7 @@ async def global_search(
     request: Request = None,
 ):
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     pool_n = max(limit * _POOL_MULT, _POOL_MIN)
     base_from = (
         "FROM document_chunks dc "

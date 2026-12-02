@@ -1,13 +1,13 @@
 """REST API routes for the curation proposals system (hosted mode only).
 
 Endpoints:
-  GET  /v1/kb/{kb_id}/proposals          — list pending proposals (editor+)
-  GET  /v1/proposals/{proposal_id}       — proposal detail inc. diff (editor+ on the KB)
+  GET  /v1/kb/{kb_id}/proposals             — list pending proposals (editor+)
+  GET  /v1/proposals/{proposal_id}          — proposal detail inc. diff (editor+ on the KB)
   POST /v1/proposals/{proposal_id}/approve  — approve → 'approved' (editor+)
   POST /v1/proposals/{proposal_id}/reject   — reject → 'rejected' (editor+)
-  POST /v1/kb/{kb_id}/curate-backlog     — reset watermark to epoch (editor+)
-  GET  /v1/curator/settings              — read curator settings (superadmin only)
-  PUT  /v1/curator/settings              — update curator settings (superadmin only)
+  POST /v1/kb/{kb_id}/curate-backlog        — reset watermark to epoch (editor+)
+  GET  /v1/curator/settings                 — read curator settings (superadmin only)
+  PUT  /v1/curator/settings                 — update curator settings (superadmin only)
 
 Permission model (editor+) mirrors api/services/hosted.py:706,719-729 (verify_document):
   - KB owner
@@ -24,13 +24,44 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from deps import get_user_id, require_superadmin
+from deps import get_user_id, is_superadmin, require_superadmin
 from services.curation_store import CurationStore
 
 router = APIRouter(tags=["curation"])
 
 
 # ── Pydantic models ──────────────────────────────────────────────────────────
+
+
+class ProposalSummaryOut(BaseModel):
+    """Lightweight proposal representation for list endpoints."""
+
+    id: str
+    document_id: str
+    status: str
+    category: str | None
+    rationale: str | None
+    created_at: datetime
+
+
+class ProposalOut(BaseModel):
+    """Full proposal detail including diff and provenance."""
+
+    id: str
+    document_id: str
+    kb_id: str
+    status: str
+    proposed_content: str | None
+    hunks: list
+    rationale: str | None
+    category: str | None
+    base_version: int | None
+    provider: str | None
+    model: str | None
+    prompt_version: str | None
+    created_at: datetime
+    decided_at: datetime | None
+    decided_by: str | None
 
 
 class CuratorSettingsOut(BaseModel):
@@ -47,7 +78,7 @@ class CuratorSettingsOut(BaseModel):
 class CuratorSettingsIn(BaseModel):
     enabled: bool | None = Field(None, description="Enable/disable the curator loop")
     interval_minutes: int | None = Field(
-        None, description="Minutes between curation passes (default 120)"
+        None, gt=0, description="Minutes between curation passes (default 120)"
     )
     provider: str | None = Field(
         None, description="LLM provider identifier (ollama, openai_compat, anthropic)"
@@ -57,21 +88,32 @@ class CuratorSettingsIn(BaseModel):
     api_key: str | None = Field(None, description="API key for the LLM provider")
 
 
-# ── Permission helpers ───────────────────────────────────────────────────────
+# ── Serialisation helpers ────────────────────────────────────────────────────
 
 
-async def _is_superadmin(pool: Any, user_id: str) -> bool:
-    """Return True if user has superadmin role.
+def _serialize_proposal(row: dict) -> dict:
+    """Cast UUID fields returned by asyncpg to str for JSON serialisation."""
+    result = dict(row)
+    for field in ("id", "document_id", "kb_id", "decided_by"):
+        if result.get(field) is not None:
+            result[field] = str(result[field])
+    return result
 
-    Defined here to avoid importing the private helper from deps.py.
-    Replicates deps._is_superadmin exactly.
+
+def _serialize_settings(row: dict) -> dict:
+    """Strip api_key and cast updated_by UUID to str.
+
+    asyncpg returns UUID columns as uuid.UUID objects; Pydantic requires str.
+    api_key must never be exposed to the client.
     """
-    if pool is None:
-        return False
-    row = await pool.fetchrow(
-        "SELECT role FROM users WHERE id = $1 AND is_active = true", user_id
-    )
-    return bool(row and row["role"] == "superadmin")
+    result = dict(row)
+    result.pop("api_key", None)
+    if result.get("updated_by") is not None:
+        result["updated_by"] = str(result["updated_by"])
+    return result
+
+
+# ── Permission helpers ───────────────────────────────────────────────────────
 
 
 async def _require_kb_editor(
@@ -80,28 +122,44 @@ async def _require_kb_editor(
     user_id: str,
     is_sa: bool,
 ) -> None:
-    """Raise HTTPException(403) unless user is editor+ on the KB.
+    """Raise 404 if the KB does not exist, 403 if user is not editor+ on it.
 
     Editor+ = KB owner, superadmin, or kb_shares.access_level = 'editor'.
     SQL pattern mirrors api/services/hosted.py:706,719-729 (verify_document).
+
+    Uses a single fetchrow query that returns {id, has_access} to distinguish
+    "KB not found" (None → 404) from "user lacks access" (has_access=False → 403).
+    Superadmins bypass the access check; only existence is verified.
     """
     if is_sa:
         row = await pool.fetchrow(
             "SELECT id FROM knowledge_bases WHERE id = $1::uuid",
             kb_id,
         )
-    else:
-        row = await pool.fetchrow(
-            "SELECT kb.id FROM knowledge_bases kb "
-            "WHERE kb.id = $1::uuid "
-            "AND (kb.user_id = $2::uuid "
-            "     OR EXISTS (SELECT 1 FROM kb_shares ks "
-            "                WHERE ks.kb_id = kb.id AND ks.shared_with = $2::uuid "
-            "                AND ks.access_level = 'editor'))",
-            kb_id,
-            user_id,
-        )
+        if not row:
+            raise HTTPException(
+                status_code=404,
+                detail={"message": "Knowledge base not found"},
+            )
+        return
+
+    row = await pool.fetchrow(
+        "SELECT kb.id, "
+        "(kb.user_id = $2::uuid "
+        " OR EXISTS (SELECT 1 FROM kb_shares ks "
+        "            WHERE ks.kb_id = kb.id AND ks.shared_with = $2::uuid "
+        "            AND ks.access_level = 'editor')) AS has_access "
+        "FROM knowledge_bases kb "
+        "WHERE kb.id = $1::uuid",
+        kb_id,
+        user_id,
+    )
     if not row:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Knowledge base not found"},
+        )
+    if not row["has_access"]:
         raise HTTPException(
             status_code=403,
             detail={"message": "Editor access required on this knowledge base"},
@@ -111,7 +169,7 @@ async def _require_kb_editor(
 # ── Proposal endpoints ───────────────────────────────────────────────────────
 
 
-@router.get("/v1/kb/{kb_id}/proposals")
+@router.get("/v1/kb/{kb_id}/proposals", response_model=list[ProposalSummaryOut])
 async def list_kb_proposals(
     kb_id: UUID,
     request: Request,
@@ -119,13 +177,14 @@ async def list_kb_proposals(
 ):
     """List pending curation proposals for a knowledge base (editor+ required)."""
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _require_kb_editor(pool, str(kb_id), user_id, is_sa)
     store = CurationStore(pool)
-    return await store.list_pending(str(kb_id))
+    rows = await store.list_pending(str(kb_id))
+    return [_serialize_proposal(r) for r in rows]
 
 
-@router.get("/v1/proposals/{proposal_id}")
+@router.get("/v1/proposals/{proposal_id}", response_model=ProposalOut)
 async def get_proposal_detail(
     proposal_id: UUID,
     request: Request,
@@ -137,9 +196,9 @@ async def get_proposal_detail(
     proposal = await store.get_proposal(str(proposal_id))
     if proposal is None:
         raise HTTPException(status_code=404, detail={"message": "Proposal not found"})
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _require_kb_editor(pool, str(proposal["kb_id"]), user_id, is_sa)
-    return proposal
+    return _serialize_proposal(proposal)
 
 
 @router.post("/v1/proposals/{proposal_id}/approve", status_code=200)
@@ -158,7 +217,7 @@ async def approve_proposal(
     proposal = await store.get_proposal(str(proposal_id))
     if proposal is None:
         raise HTTPException(status_code=404, detail={"message": "Proposal not found"})
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _require_kb_editor(pool, str(proposal["kb_id"]), user_id, is_sa)
     updated = await store.set_status(str(proposal_id), "approved", decided_by=user_id)
     if not updated:
@@ -184,7 +243,7 @@ async def reject_proposal(
     proposal = await store.get_proposal(str(proposal_id))
     if proposal is None:
         raise HTTPException(status_code=404, detail={"message": "Proposal not found"})
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _require_kb_editor(pool, str(proposal["kb_id"]), user_id, is_sa)
     updated = await store.set_status(str(proposal_id), "rejected", decided_by=user_id)
     if not updated:
@@ -207,7 +266,7 @@ async def curate_backlog(
     asynchronously by the curator MCP loop when it next runs.
     """
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _require_kb_editor(pool, str(kb_id), user_id, is_sa)
     store = CurationStore(pool)
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -234,8 +293,7 @@ async def get_curator_settings(
             status_code=404,
             detail={"message": "Curator settings not configured"},
         )
-    row.pop("api_key", None)  # never expose to client
-    return row
+    return _serialize_settings(row)
 
 
 @router.put("/v1/curator/settings", response_model=CuratorSettingsOut, status_code=200)
@@ -257,5 +315,4 @@ async def update_curator_settings(
             status_code=404,
             detail={"message": "Curator settings not configured"},
         )
-    row.pop("api_key", None)
-    return row
+    return _serialize_settings(row)

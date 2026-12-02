@@ -11,7 +11,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from deps import _is_superadmin, get_user_id
+from deps import is_superadmin, get_user_id
 
 router = APIRouter(prefix="/v1/knowledge-bases", tags=["shares"])
 
@@ -45,7 +45,7 @@ async def _require_kb_owner(kb_id: uuid.UUID, user_id: str, pool) -> None:
 
 async def _can_access_kb(pool, kb_id, user_id) -> bool:
     """True si el usuario puede abrir la wiki: dueño, compartida con él, o superadmin."""
-    if await _is_superadmin(pool, user_id):
+    if await is_superadmin(pool, user_id):
         return True
     return bool(
         await pool.fetchval(
