@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     CURATOR_LLM_CONNECT_TIMEOUT: float = 10.0  # s para establecer la conexión TCP
     CURATOR_LLM_READ_TIMEOUT: float = 120.0  # s para leer la respuesta completa
     CURATOR_LLM_MAX_TOKENS: int = 4096  # máximo de tokens de salida (Anthropic)
+    CURATOR_QUERY_CONTENT_CHARS: int = (
+        200  # extracto máximo del contenido para la query de relacionadas
+    )
 
 
 settings = Settings()

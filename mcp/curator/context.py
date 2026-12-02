@@ -8,7 +8,7 @@ automáticamente en ese caso.
 
 from __future__ import annotations
 
-_QUERY_CONTENT_CHARS = 200  # Extracto máximo del contenido para construir la query
+from config import settings
 
 
 def _build_query(doc: dict) -> str:
@@ -19,7 +19,7 @@ def _build_query(doc: dict) -> str:
     """
     title = (doc.get("title") or "").strip()
     content = (doc.get("content") or "").strip()
-    excerpt = content[:_QUERY_CONTENT_CHARS]
+    excerpt = content[: settings.CURATOR_QUERY_CONTENT_CHARS]
     return f"{title} {excerpt}".strip()
 
 
@@ -57,7 +57,7 @@ async def related_pages(
     # auto-exclusión del propio documento.
     candidates = await fs.search_chunks(kb_id, query, limit * 3)
 
-    seen_paths: set[str] = set()
+    seen_paths: set[str | None] = set()
     result: list[dict] = []
 
     for chunk in candidates:

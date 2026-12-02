@@ -3,7 +3,7 @@
 Unit tests: fake VaultFS (AsyncMock of search_chunks) — no live Postgres required.
 """
 
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 from curator.context import related_pages
 
@@ -58,7 +58,7 @@ async def test_related_pages_returns_topk():
     result = await related_pages(fs, _KB_ID, _DOC, limit=5)
 
     assert len(result) == 5
-    fs.search_chunks.assert_called_once()
+    fs.search_chunks.assert_called_once_with(_KB_ID, ANY, 15)
 
 
 async def test_related_pages_excludes_self():
