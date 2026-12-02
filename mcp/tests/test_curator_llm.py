@@ -6,6 +6,8 @@ No se usa respx ni pytest-httpx porque no están instalados en este proyecto.
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 import curator.llm as llm_mod
 from curator.llm import (
     AnthropicProvider,
@@ -187,3 +189,147 @@ def test_factory_missing_api_key_for_openai_returns_none():
         {"provider": "openai", "base_url": "http://x", "model": "m"}
     )
     assert result is None
+
+
+def test_factory_missing_model_returns_none():
+    """build_curator_llm devuelve None si falta model (config esencial)."""
+    result = build_curator_llm({"provider": "ollama", "base_url": "http://x"})
+    assert result is None
+
+
+def test_factory_not_dict_returns_none():
+    """build_curator_llm devuelve None si cfg no es dict."""
+    assert build_curator_llm("ollama") is None
+    assert build_curator_llm(None) is None
+
+
+def test_factory_whitespace_values_treated_as_absent():
+    """build_curator_llm trata strings con solo espacios como ausentes."""
+    result = build_curator_llm(
+        {"provider": "ollama", "base_url": "   ", "model": "llama3"}
+    )
+    assert result is None
+
+
+def test_factory_non_string_base_url_returns_none():
+    """build_curator_llm rechaza base_url numérica (no es str)."""
+    result = build_curator_llm(
+        {"provider": "ollama", "base_url": 42, "model": "llama3"}
+    )
+    assert result is None
+
+
+# ---------------------------------------------------------------------------
+# Tests de URL building
+# ---------------------------------------------------------------------------
+
+
+async def test_openai_base_url_with_v1_suffix_no_duplicate(monkeypatch):
+    """OpenAICompatProvider no duplica /v1 si base_url ya termina en /v1."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"choices": [{"message": {"content": "ok"}}]},
+    )
+    provider = OpenAICompatProvider(
+        base_url="http://api.example.com/v1",
+        model="gpt-4o",
+        api_key="sk-test",
+    )
+    await provider.complete(system="sys", user="usr")
+    url = mock_client.post.call_args.args[0]
+    assert url == "http://api.example.com/v1/chat/completions"
+
+
+async def test_openai_base_url_with_v1_trailing_slash_no_duplicate(monkeypatch):
+    """OpenAICompatProvider elimina también el / final antes de quitar /v1."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"choices": [{"message": {"content": "ok"}}]},
+    )
+    provider = OpenAICompatProvider(
+        base_url="http://api.example.com/v1/",
+        model="gpt-4o",
+        api_key="sk-test",
+    )
+    await provider.complete(system="sys", user="usr")
+    url = mock_client.post.call_args.args[0]
+    assert url == "http://api.example.com/v1/chat/completions"
+
+
+# ---------------------------------------------------------------------------
+# Tests de parseo de errores (body inesperado con 200 OK)
+# ---------------------------------------------------------------------------
+
+
+async def test_ollama_bad_body_raises_value_error(monkeypatch):
+    """OllamaProvider con body sin 'message' (200 OK) lanza ValueError descriptivo."""
+    _mock_http(monkeypatch, {"error": "model not found"})
+    provider = OllamaProvider(base_url="http://localhost:11434", model="missing")
+    with pytest.raises(ValueError, match="OllamaProvider"):
+        await provider.complete(system="sys", user="usr")
+
+
+async def test_openai_content_null_raises_value_error(monkeypatch):
+    """OpenAICompatProvider con content null lanza ValueError (no devuelve None)."""
+    _mock_http(monkeypatch, {"choices": [{"message": {"content": None}}]})
+    provider = OpenAICompatProvider(base_url="http://x", model="m", api_key="k")
+    with pytest.raises(ValueError, match="OpenAICompatProvider"):
+        await provider.complete(system="sys", user="usr")
+
+
+async def test_openai_choices_empty_raises_value_error(monkeypatch):
+    """OpenAICompatProvider con choices=[] lanza ValueError."""
+    _mock_http(monkeypatch, {"choices": []})
+    provider = OpenAICompatProvider(base_url="http://x", model="m", api_key="k")
+    with pytest.raises(ValueError, match="OpenAICompatProvider"):
+        await provider.complete(system="sys", user="usr")
+
+
+async def test_anthropic_content_empty_raises_value_error(monkeypatch):
+    """AnthropicProvider con content=[] (ningún bloque text) lanza ValueError."""
+    _mock_http(monkeypatch, {"content": []})
+    provider = AnthropicProvider(
+        base_url="https://api.anthropic.com", model="m", api_key="k"
+    )
+    with pytest.raises(ValueError, match="AnthropicProvider"):
+        await provider.complete(system="sys", user="usr")
+
+
+async def test_anthropic_multiple_text_blocks_concatenated(monkeypatch):
+    """AnthropicProvider concatena el texto de TODOS los bloques de tipo text."""
+    _mock_http(
+        monkeypatch,
+        {
+            "content": [
+                {"type": "text", "text": "parte uno "},
+                {"type": "tool_use", "id": "x"},
+                {"type": "text", "text": "parte dos"},
+            ]
+        },
+    )
+    provider = AnthropicProvider(
+        base_url="https://api.anthropic.com", model="m", api_key="k"
+    )
+    result = await provider.complete(system="sys", user="usr")
+    assert result == "parte uno parte dos"
+
+
+async def test_factory_invalid_max_tokens_uses_config_default(monkeypatch):
+    """build_curator_llm con max_tokens inválido usa CURATOR_LLM_MAX_TOKENS del config."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"content": [{"type": "text", "text": "ok"}]},
+    )
+    provider = build_curator_llm(
+        {
+            "provider": "anthropic",
+            "base_url": "https://api.anthropic.com",
+            "model": "m",
+            "api_key": "k",
+            "max_tokens": -1,
+        }
+    )
+    assert isinstance(provider, AnthropicProvider)
+    await provider.complete(system="sys", user="usr")
+    body = mock_client.post.call_args.kwargs["json"]
+    assert body["max_tokens"] == 4096  # default de CURATOR_LLM_MAX_TOKENS

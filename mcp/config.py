@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     SERVER_FILES_ROOT: str = "/home/ubuntu/wiki/files"
     LINT_INTERVAL_MINUTES: int = 360  # bucle programado del linter; 0 desactiva
     LINT_CONFIG_DIR: str = "config/lint"
+    # --- Timeouts y límites del cliente LLM del curador (T-002 añadirá el resto) ---
+    CURATOR_LLM_CONNECT_TIMEOUT: float = 10.0  # s para establecer la conexión TCP
+    CURATOR_LLM_READ_TIMEOUT: float = 120.0  # s para leer la respuesta completa
+    CURATOR_LLM_MAX_TOKENS: int = 4096  # máximo de tokens de salida (Anthropic)
 
 
 settings = Settings()
