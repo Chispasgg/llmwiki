@@ -137,7 +137,8 @@ class VaultFS(ABC):
         the proposal ``applied``.
 
         Post-commit derived data (chunks, document_references, staleness propagation)
-        are updated outside the lock and are best-effort / retryable.
+        are updated outside the lock and are best-effort: failures are logged and do not
+        revert the application (the document is already updated and versioned atomically).
 
         Returns:
             ``{"ok": True, "status": "applied"}`` — applied successfully.

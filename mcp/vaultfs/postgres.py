@@ -510,30 +510,44 @@ class PostgresVaultFS(VaultFS):
         One transaction covers: proposal lock, document lock, KB authorization,
         CAS version check, history snapshot, document update, proposal status update.
 
-        Post-commit steps (chunks, document_references, staleness propagation) run
-        outside the lock and are best-effort / retryable — same pattern as apply_str_replace.
+        Lock order -- document FIRST, proposal SECOND -- matches the ON DELETE CASCADE
+        direction (deleting a document cascades to its proposals). Inverse order risks
+        deadlock with concurrent physical deletes.
+
+        Flow:
+          Pre-read (no lock): fetch document_id + status from curation_proposals for a
+            fast early exit on not_found / not_approved without opening a heavyweight
+            transaction.
+          Transaction: lock documents FOR UPDATE; lock curation_proposals FOR UPDATE and
+            re-check status under lock (catches status changes since the pre-read); KB
+            auth; CAS on version; INSERT document_history (wiki pages with real changes
+            only); UPDATE documents; UPDATE curation_proposals=applied.
+
+        Post-commit derived data (chunks, document_references, staleness propagation)
+        are updated outside the lock and are best-effort: failures are logged and do not
+        revert the application (the document is already updated and versioned atomically).
         ``update_references`` is imported lazily to avoid a circular import at module
-        load time (postgres → tools.references → vaultfs → postgres).
+        load time (postgres -> tools.references -> vaultfs -> postgres).
         """
         pool = await get_pool()
+
+        # Pre-read without lock: fast exit for obviously invalid requests.
+        # Only document_id and status are needed here; the full proposal is re-fetched
+        # under lock inside the transaction.
+        pre_check = await pool.fetchrow(
+            "SELECT document_id, status FROM curation_proposals WHERE id = $1",
+            proposal_id,
+        )
+        if pre_check is None:
+            return {"ok": False, "reason": "not_found"}
+        if pre_check["status"] != "approved":
+            return {"ok": False, "reason": "not_approved"}
+
+        doc_id = str(pre_check["document_id"])
+
         async with pool.acquire() as conn:
             async with conn.transaction():
-                # 1. Lock the proposal row. Fetching without status filter lets us
-                #    distinguish not_found from not_approved in a single round-trip.
-                proposal = await conn.fetchrow(
-                    "SELECT id, document_id, kb_id, proposed_content, base_version, decided_by, status "
-                    "FROM curation_proposals WHERE id = $1 FOR UPDATE",
-                    proposal_id,
-                )
-                if proposal is None:
-                    return {"ok": False, "reason": "not_found"}
-                if proposal["status"] != "approved":
-                    return {"ok": False, "reason": "not_approved"}
-
-                doc_id = str(proposal["document_id"])
-                kb_id = str(proposal["kb_id"])
-
-                # 2. Lock the document row.
+                # 1. Lock the DOCUMENT first (matches ON DELETE CASCADE order).
                 doc = await conn.fetchrow(
                     "SELECT content, version, knowledge_base_id, path "
                     "FROM documents WHERE id = $1 FOR UPDATE",
@@ -543,9 +557,26 @@ class PostgresVaultFS(VaultFS):
                     # FK should prevent this, but be defensive.
                     return {"ok": False, "reason": "not_found"}
 
+                doc_path = doc["path"] or ""
+                is_wiki = doc_path.startswith("/wiki/")
+
+                # 2. Lock the PROPOSAL second, re-checking status under lock.
+                # Status may have changed (e.g. rejected) between the pre-read and now.
+                proposal = await conn.fetchrow(
+                    "SELECT id, kb_id, proposed_content, base_version, decided_by, status "
+                    "FROM curation_proposals WHERE id = $1 FOR UPDATE",
+                    proposal_id,
+                )
+                if proposal is None:
+                    return {"ok": False, "reason": "not_found"}
+                if proposal["status"] != "approved":
+                    return {"ok": False, "reason": "not_approved"}
+
+                kb_id = str(proposal["kb_id"])
+
                 # 3. KB authorization.
                 # Codex finding: kb_id FKs on curation_proposals and documents are
-                # independent paths — the DB does not enforce their equality.
+                # independent paths -- the DB does not enforce their equality.
                 if str(doc["knowledge_base_id"]) != kb_id:
                     return {"ok": False, "reason": "kb_mismatch"}
 
@@ -557,7 +588,7 @@ class PostgresVaultFS(VaultFS):
                     )
                     return {"ok": False, "reason": "stale"}
 
-                # 5. All checks passed — apply atomically.
+                # 5. All checks passed -- apply atomically.
                 old_content = doc["content"] or ""
                 proposed_content = proposal["proposed_content"]
                 decided_by = (
@@ -566,14 +597,18 @@ class PostgresVaultFS(VaultFS):
                     else self.user_id
                 )
 
-                await conn.execute(
-                    "INSERT INTO document_history (document_id, user_id, content, version) "
-                    "VALUES ($1, $2, $3, $4)",
-                    doc_id,
-                    decided_by,
-                    old_content,
-                    doc["version"],
-                )
+                # Snapshot previous content only for wiki pages with a real change
+                # (same condition as update_document / apply_str_replace).
+                if is_wiki and old_content.strip() != proposed_content.strip():
+                    await conn.execute(
+                        "INSERT INTO document_history (document_id, user_id, content, version) "
+                        "VALUES ($1, $2, $3, $4)",
+                        doc_id,
+                        decided_by,
+                        old_content,
+                        doc["version"],
+                    )
+
                 await conn.execute(
                     "UPDATE documents SET "
                     "content = $1, version = version + 1, updated_at = now(), "
@@ -588,10 +623,7 @@ class PostgresVaultFS(VaultFS):
                     proposal_id,
                 )
 
-            doc_path = doc["path"] or ""
-            is_wiki = doc_path.startswith("/wiki/")
-
-        # Outside the lock: best-effort derived data (retryable on failure).
+        # Outside the lock: best-effort derived data (failures are logged, do not revert).
         if proposed_content.strip():
             try:
                 await self._store_chunks(doc_id, kb_id, proposed_content)
@@ -601,7 +633,7 @@ class PostgresVaultFS(VaultFS):
         if is_wiki:
             try:
                 # Lazy import breaks the circular dependency:
-                # postgres → tools.references → vaultfs → postgres (already in sys.modules)
+                # postgres -> tools.references -> vaultfs -> postgres (already in sys.modules)
                 from tools.references import update_references
 
                 await update_references(self, kb_id, doc_id, proposed_content, doc_path)

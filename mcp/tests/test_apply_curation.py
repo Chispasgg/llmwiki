@@ -5,6 +5,13 @@ Integration test: requires DATABASE_URL env pointing to a Postgres with the
     test schema applied. Run with:
         DATABASE_URL=postgresql://postgres:postgres@localhost:5434/supavault_test \
         uv run pytest tests/test_apply_curation.py -v  (from mcp/)
+
+Lock-order contract (rework ciclo 1):
+    Documents are locked BEFORE curation_proposals to match the ON DELETE CASCADE
+    order (deleting a document cascades to its proposals). Inverse order risks
+    deadlock. The pre-check reads the proposal without a lock just to obtain the
+    document_id and do an early exit on obvious failures; the actual locking
+    happens inside the transaction in document→proposal order.
 """
 
 import os
@@ -25,9 +32,15 @@ _KB_ID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 _USER_ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
 _DECIDER_ID = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
 
-_APPROVED_PROPOSAL = {
-    "id": _PROPOSAL_ID,
+# Pre-check row: minimal columns fetched without a lock before opening the transaction.
+_PRE_CHECK_APPROVED = {
     "document_id": _DOC_ID,
+    "status": "approved",
+}
+
+# Full proposal row as returned by the locked SELECT inside the transaction.
+_APPROVED_PROPOSAL_LOCKED = {
+    "id": _PROPOSAL_ID,
     "kb_id": _KB_ID,
     "proposed_content": "New improved content",
     "base_version": 5,
@@ -48,10 +61,15 @@ _MATCHING_DOC = {
 # ---------------------------------------------------------------------------
 
 
-def _build_pool(fetchrow_returns: list):
-    """Return (pool, conn) mock with conn.fetchrow iterating fetchrow_returns."""
+def _build_pool(pool_fetchrow_return, conn_fetchrow_returns: list):
+    """Return (pool, conn) mock.
+
+    pool.fetchrow handles the pre-read (no lock, before the transaction).
+    conn.fetchrow iterates conn_fetchrow_returns for the locked reads inside
+    the transaction (document first, then proposal).
+    """
     conn = AsyncMock()
-    conn.fetchrow = AsyncMock(side_effect=fetchrow_returns)
+    conn.fetchrow = AsyncMock(side_effect=conn_fetchrow_returns)
     conn.execute = AsyncMock()
     tx_cm = MagicMock()
     tx_cm.__aenter__ = AsyncMock(return_value=None)
@@ -62,6 +80,7 @@ def _build_pool(fetchrow_returns: list):
     acquire_cm.__aexit__ = AsyncMock(return_value=False)
     pool = MagicMock()
     pool.acquire = MagicMock(return_value=acquire_cm)
+    pool.fetchrow = AsyncMock(return_value=pool_fetchrow_return)
     pool.execute = AsyncMock()
     return pool, conn
 
@@ -79,20 +98,31 @@ def _svc(monkeypatch, pool):
 
 
 async def test_apply_not_found(monkeypatch):
-    """Proposal id does not exist in curation_proposals → not_found."""
-    pool, conn = _build_pool([None])
+    """Proposal id does not exist → not_found (detected in the pre-check, no transaction)."""
+    pool, conn = _build_pool(None, [])
     svc = _svc(monkeypatch, pool)
     result = await svc.apply_curation(_PROPOSAL_ID)
     assert result == {"ok": False, "reason": "not_found"}
-    executed = " ".join(c.args[0] for c in conn.execute.call_args_list)
-    assert "INSERT INTO document_history" not in executed
-    assert "UPDATE documents" not in executed
+    # No transaction was opened, so conn.execute is never called.
+    assert conn.execute.call_count == 0
 
 
 async def test_apply_rejects_non_approved(monkeypatch):
-    """Proposal exists but is not approved (e.g. pending) → not_approved, nothing written."""
-    pending_proposal = {**_APPROVED_PROPOSAL, "status": "pending"}
-    pool, conn = _build_pool([pending_proposal])
+    """Proposal exists but is not approved → not_approved (pre-check, no transaction)."""
+    pre_check_pending = {"document_id": _DOC_ID, "status": "pending"}
+    pool, conn = _build_pool(pre_check_pending, [])
+    svc = _svc(monkeypatch, pool)
+    result = await svc.apply_curation(_PROPOSAL_ID)
+    assert result == {"ok": False, "reason": "not_approved"}
+    assert conn.execute.call_count == 0
+
+
+async def test_apply_rejects_if_status_changed_between_precheck_and_lock(monkeypatch):
+    """If the proposal status changes from approved to something else between the
+    pre-check (no lock) and the lock acquisition inside the transaction, the
+    re-check under lock catches it and returns not_approved without writing."""
+    already_applied = {**_APPROVED_PROPOSAL_LOCKED, "status": "applied"}
+    pool, conn = _build_pool(_PRE_CHECK_APPROVED, [_MATCHING_DOC, already_applied])
     svc = _svc(monkeypatch, pool)
     result = await svc.apply_curation(_PROPOSAL_ID)
     assert result == {"ok": False, "reason": "not_approved"}
@@ -104,11 +134,13 @@ async def test_apply_rejects_non_approved(monkeypatch):
 async def test_apply_kb_mismatch(monkeypatch):
     """Document belongs to a different KB than the proposal → kb_mismatch, nothing written.
 
-    Codex finding: kb_id FKs on curation_proposals and documents are independent;
-    apply_curation must verify they match, not rely on the DB to do it.
+    Codex finding: kb_id FKs on curation_proposals and documents are independent
+    paths — the DB does not enforce their equality.
     """
     different_kb_doc = {**_MATCHING_DOC, "knowledge_base_id": "other-kb-id"}
-    pool, conn = _build_pool([_APPROVED_PROPOSAL, different_kb_doc])
+    pool, conn = _build_pool(
+        _PRE_CHECK_APPROVED, [different_kb_doc, _APPROVED_PROPOSAL_LOCKED]
+    )
     svc = _svc(monkeypatch, pool)
     result = await svc.apply_curation(_PROPOSAL_ID)
     assert result == {"ok": False, "reason": "kb_mismatch"}
@@ -123,20 +155,25 @@ async def test_apply_stale_when_version_changed(monkeypatch):
     CAS guard: the page was edited between proposal generation and approval.
     """
     newer_doc = {**_MATCHING_DOC, "version": 6}  # base_version in proposal is 5
-    pool, conn = _build_pool([_APPROVED_PROPOSAL, newer_doc])
+    pool, conn = _build_pool(
+        _PRE_CHECK_APPROVED, [newer_doc, _APPROVED_PROPOSAL_LOCKED]
+    )
     svc = _svc(monkeypatch, pool)
     result = await svc.apply_curation(_PROPOSAL_ID)
     assert result == {"ok": False, "reason": "stale"}
     executed = " ".join(c.args[0] for c in conn.execute.call_args_list)
     assert "stale" in executed
     assert "INSERT INTO document_history" not in executed
-    # Document must NOT be modified when stale
+    # Document must NOT be modified when stale.
     assert "version = version + 1" not in executed
 
 
 async def test_apply_applies_and_snapshots_history(monkeypatch):
-    """Happy path: history is snapshotted, document updated, proposal marked applied."""
-    pool, conn = _build_pool([_APPROVED_PROPOSAL, _MATCHING_DOC])
+    """Happy path (wiki page, content changed): history snapshotted, document updated,
+    proposal marked applied."""
+    pool, conn = _build_pool(
+        _PRE_CHECK_APPROVED, [_MATCHING_DOC, _APPROVED_PROPOSAL_LOCKED]
+    )
     svc = _svc(monkeypatch, pool)
     result = await svc.apply_curation(_PROPOSAL_ID)
     assert result == {"ok": True, "status": "applied"}
@@ -148,33 +185,59 @@ async def test_apply_applies_and_snapshots_history(monkeypatch):
     assert any("status = 'applied'" in s for s in executed)
 
 
-async def test_apply_uses_for_update_on_both_rows(monkeypatch):
-    """Both SELECT statements must use FOR UPDATE to prevent concurrent modification."""
-    pool, conn = _build_pool([_APPROVED_PROPOSAL, _MATCHING_DOC])
+async def test_apply_document_locked_before_proposal(monkeypatch):
+    """Documents must be locked BEFORE curation_proposals to match the ON DELETE CASCADE
+    order: deleting a document cascades to its proposals (document→proposal). The inverse
+    order (proposal→document) risks deadlock with concurrent physical deletes."""
+    pool, conn = _build_pool(
+        _PRE_CHECK_APPROVED, [_MATCHING_DOC, _APPROVED_PROPOSAL_LOCKED]
+    )
     svc = _svc(monkeypatch, pool)
     await svc.apply_curation(_PROPOSAL_ID)
     sqls = [c.args[0] for c in conn.fetchrow.call_args_list]
-    assert all("FOR UPDATE" in s for s in sqls)
+    assert len(sqls) == 2, f"Expected 2 locked SELECTs, got {len(sqls)}"
+    # document locked first
+    assert "documents" in sqls[0] and "FOR UPDATE" in sqls[0]
+    # proposal locked second
+    assert "curation_proposals" in sqls[1] and "FOR UPDATE" in sqls[1]
 
 
 async def test_apply_stores_chunks_after_success(monkeypatch):
     """_store_chunks is called with proposed_content outside the transaction (best-effort)."""
-    pool, conn = _build_pool([_APPROVED_PROPOSAL, _MATCHING_DOC])
+    pool, conn = _build_pool(
+        _PRE_CHECK_APPROVED, [_MATCHING_DOC, _APPROVED_PROPOSAL_LOCKED]
+    )
     svc = _svc(monkeypatch, pool)
     await svc.apply_curation(_PROPOSAL_ID)
     svc._store_chunks.assert_called_once()
-    # proposed_content must be in the call args
     call_args = svc._store_chunks.call_args
-    assert _APPROVED_PROPOSAL["proposed_content"] in call_args.args
+    assert _APPROVED_PROPOSAL_LOCKED["proposed_content"] in call_args.args
 
 
 async def test_apply_does_not_store_chunks_on_stale(monkeypatch):
     """_store_chunks must NOT be called when the proposal is stale."""
     newer_doc = {**_MATCHING_DOC, "version": 6}
-    pool, conn = _build_pool([_APPROVED_PROPOSAL, newer_doc])
+    pool, conn = _build_pool(
+        _PRE_CHECK_APPROVED, [newer_doc, _APPROVED_PROPOSAL_LOCKED]
+    )
     svc = _svc(monkeypatch, pool)
     await svc.apply_curation(_PROPOSAL_ID)
     svc._store_chunks.assert_not_called()
+
+
+async def test_apply_non_wiki_does_not_snapshot_history(monkeypatch):
+    """History is NOT written for non-wiki paths — consistent with update_document /
+    apply_str_replace. The document update still happens."""
+    non_wiki_doc = {**_MATCHING_DOC, "path": "/notes/page.md"}
+    pool, conn = _build_pool(
+        _PRE_CHECK_APPROVED, [non_wiki_doc, _APPROVED_PROPOSAL_LOCKED]
+    )
+    svc = _svc(monkeypatch, pool)
+    result = await svc.apply_curation(_PROPOSAL_ID)
+    assert result == {"ok": True, "status": "applied"}
+    executed = " ".join(c.args[0] for c in conn.execute.call_args_list)
+    assert "INSERT INTO document_history" not in executed
+    assert "version = version + 1" in executed  # document IS still updated
 
 
 # ---------------------------------------------------------------------------
@@ -195,8 +258,8 @@ async def test_integration_apply_curation_snapshots_history(monkeypatch):
     """apply_curation writes document_history with the previous content and version,
     increments documents.version, and marks the proposal applied — against a real DB.
 
-    Fixtures are committed so apply_curation (which opens its own connection) can see
-    them. Cleanup DELETEs are issued in a finally block.
+    Fixtures are committed so apply_curation (which opens its own connections) can
+    see them. Cleanup DELETEs are issued in a finally block.
     """
     import importlib.util
     from pathlib import Path
@@ -227,7 +290,7 @@ async def test_integration_apply_curation_snapshots_history(monkeypatch):
 
     user_id = kb_id = doc_id = proposal_id = None
     try:
-        # ----- Create fixtures (committed so apply_curation connection can see them) -----
+        # ----- Create fixtures (committed so apply_curation connections can see them) -----
         async with pool.acquire() as conn:
             user_id = await conn.fetchval(
                 "INSERT INTO users (email, password_hash, display_name, role) "
