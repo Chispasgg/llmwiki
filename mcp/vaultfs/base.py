@@ -125,3 +125,29 @@ class VaultFS(ABC):
         from the resulting content's frontmatter.
         """
         ...
+
+    @abstractmethod
+    async def apply_curation(self, proposal_id: str) -> dict:
+        """Apply an approved curation proposal atomically (all-or-nothing).
+
+        In a single transaction: locks the proposal and the document, verifies KB
+        authorization (kb_mismatch guard from independent FK paths), detects drift via
+        CAS on ``version`` vs ``base_version``, snapshots the previous content to
+        ``document_history``, updates the document with ``proposed_content``, and marks
+        the proposal ``applied``.
+
+        Post-commit derived data (chunks, document_references, staleness propagation)
+        are updated outside the lock and are best-effort / retryable.
+
+        Returns:
+            ``{"ok": True, "status": "applied"}`` — applied successfully.
+            ``{"ok": False, "reason": "not_found"}``    — proposal id unknown.
+            ``{"ok": False, "reason": "not_approved"}`` — proposal exists but is not in
+                the ``approved`` state.
+            ``{"ok": False, "reason": "kb_mismatch"}``  — document KB ≠ proposal KB.
+            ``{"ok": False, "reason": "stale"}``        — doc version ≠ base_version;
+                proposal is marked ``stale`` before returning.
+
+        Hosted-only. ``SqliteVaultFS`` raises ``NotImplementedError``.
+        """
+        ...
