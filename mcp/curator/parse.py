@@ -1,11 +1,12 @@
 """Parseo tolerante de la respuesta del LLM del curador.
 
-El LLM puede devolver el JSON envuelto en un bloque ```json ... ``` o con texto
-alrededor. Esta función lo extrae y valida los campos obligatorios antes de
-construir un CurationProposal.
+El LLM puede devolver el JSON envuelto en un bloque ```json ... ```, con texto
+antes o después, o con objetos JSON parciales previos. Este módulo prueba
+múltiples candidatos en orden de prioridad y usa el primero que sea un objeto
+JSON válido con todos los campos obligatorios.
 
-Nunca lanza excepción: devuelve None y registra un warning si el texto no
-contiene JSON válido o faltan campos obligatorios.
+Nunca lanza excepción: devuelve None y registra un warning si ningún candidato
+produce una propuesta válida.
 """
 
 from __future__ import annotations
@@ -14,16 +15,17 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
-# Categorías admitidas. Si el LLM devuelve otra cosa, se usa el valor por defecto.
+# Categorías admitidas. Categoría desconocida/ausente → _DEFAULT_CATEGORY.
 _VALID_CATEGORIES = frozenset(
     {"normalize", "dedup", "crosslink", "contradiction", "merge"}
 )
 _DEFAULT_CATEGORY = "normalize"
 
-# Regex para bloque delimitado por ```json ... ```
+# Regex para cada bloque delimitado por ```json ... ``` (non-greedy, puede haber varios).
 _FENCED_JSON_RE = re.compile(r"```json\s*(.*?)\s*```", re.DOTALL)
 
 
@@ -37,87 +39,74 @@ class CurationProposal:
     category: str
 
 
-def _extract_json_text(text: str) -> str | None:
-    """Extrae el primer bloque JSON encontrado en el texto.
+def _iter_candidates(text: str) -> Iterator[str]:
+    """Genera cadenas candidatas a parsear como JSON, en orden de prioridad.
 
-    Estrategia en orden:
-    1. Bloque delimitado por ```json ... ```
-    2. JSON completo suelto (el texto completo parseado directamente)
-    3. Primera aparición de {...} con re.DOTALL
+    Estrategia:
+    1. Cada bloque delimitado por ```json ... ``` (en orden de aparición).
+    2. El texto completo stripped (cubre el caso JSON limpio sin envoltorio).
+    3. Cada objeto ``{...}`` encontrado de izquierda a derecha mediante
+       ``JSONDecoder.raw_decode``; avanza la posición tras cada objeto válido,
+       por lo que no produce candidatos solapados.
     """
-    # 1. Bloque fenced
-    m = _FENCED_JSON_RE.search(text)
-    if m:
-        return m.group(1)
+    # 1. Bloques fenced — puede haber varios; se prueban en orden.
+    for m in _FENCED_JSON_RE.finditer(text):
+        yield m.group(1).strip()
 
-    # 2. Texto completo
-    stripped = text.strip()
-    if stripped.startswith("{"):
-        return stripped
+    # 2. Texto completo (cubre JSON plano).
+    yield text.strip()
 
-    # 3. Primera aparición de { ... }
-    m2 = re.search(r"\{.*\}", text, re.DOTALL)
-    if m2:
-        return m2.group(0)
+    # 3. Objetos {...} de izquierda a derecha usando raw_decode para encontrar
+    #    el límite real del objeto (evita la captura greedy que mezcla objetos).
+    decoder = json.JSONDecoder()
+    pos = 0
+    while pos < len(text):
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            _, end = decoder.raw_decode(text, idx)
+            yield text[idx:end]
+            pos = end  # avanzar tras el objeto encontrado
+        except json.JSONDecodeError:
+            pos = idx + 1  # ese { no inicia un objeto válido; seguir buscando
 
-    return None
 
+def _build_proposal(data: dict) -> CurationProposal | None:
+    """Valida los campos de un dict JSON y construye un CurationProposal.
 
-def parse_curation_response(text: str) -> CurationProposal | None:
-    """Parsea la respuesta del LLM y devuelve una CurationProposal validada.
+    Invariantes:
+    - ``proposed_content`` debe ser str no vacío.
+    - ``hunks`` debe ser list (puede ser lista vacía).
+    - ``rationale`` debe ser str (acepta cadena vacía; solo valida tipo).
+    - ``category`` desconocida o ausente se sustituye por ``'normalize'``
+      (tolerante; no rechaza una propuesta correcta por categoría imprecisa).
 
-    Devuelve None y registra un warning si:
-    - el texto no contiene ningún JSON válido
-    - faltan `proposed_content` (str no vacío), `hunks` (list) o `rationale` (str)
+    Devuelve None si algún campo obligatorio no cumple su tipo/restricción.
+    No registra warnings; los emite parse_curation_response al final.
     """
-    json_text = _extract_json_text(text)
-    if json_text is None:
-        logger.warning(
-            "parse_curation_response: no se encontró bloque JSON en la respuesta"
-        )
-        return None
-
-    try:
-        data = json.loads(json_text)
-    except json.JSONDecodeError as exc:
-        logger.warning("parse_curation_response: JSON inválido — %s", exc)
-        return None
-
-    if not isinstance(data, dict):
-        logger.warning("parse_curation_response: el JSON raíz no es un objeto")
-        return None
-
-    # Validar proposed_content
     proposed_content = data.get("proposed_content")
     if not isinstance(proposed_content, str) or not proposed_content.strip():
-        logger.warning("parse_curation_response: 'proposed_content' ausente o vacío")
         return None
 
-    # Validar hunks
     hunks = data.get("hunks")
     if not isinstance(hunks, list):
-        logger.warning("parse_curation_response: 'hunks' ausente o no es lista")
         return None
 
-    # Validar rationale
     rationale = data.get("rationale")
     if not isinstance(rationale, str):
-        logger.warning("parse_curation_response: 'rationale' ausente o no es str")
         return None
 
-    # Validar category — tolerante: categoria desconocida cae al default
     raw_category = data.get("category", "")
-    category = (
-        raw_category
-        if isinstance(raw_category, str) and raw_category in _VALID_CATEGORIES
-        else _DEFAULT_CATEGORY
-    )
-    if category != raw_category:
+    if isinstance(raw_category, str) and raw_category in _VALID_CATEGORIES:
+        category = raw_category
+    else:
         logger.warning(
             "parse_curation_response: category %r no reconocida; usando %r",
             raw_category,
             _DEFAULT_CATEGORY,
         )
+        category = _DEFAULT_CATEGORY
 
     return CurationProposal(
         proposed_content=proposed_content,
@@ -125,3 +114,41 @@ def parse_curation_response(text: str) -> CurationProposal | None:
         rationale=rationale,
         category=category,
     )
+
+
+def parse_curation_response(text: str) -> CurationProposal | None:
+    """Parsea la respuesta del LLM y devuelve la primera CurationProposal válida.
+
+    Prueba candidatos JSON en orden (bloques ```json```, texto completo, objetos
+    ``{...}`` de izquierda a derecha). Por cada candidato que sea un dict válido,
+    intenta construir una CurationProposal. Devuelve la primera que supera la
+    validación de campos.
+
+    Invariantes de validación:
+    - ``proposed_content``: str no vacío (obligatorio).
+    - ``hunks``: list (puede ser vacía; obligatorio).
+    - ``rationale``: str (acepta cadena vacía; solo valida tipo; obligatorio).
+    - ``category``: uno de {normalize, dedup, crosslink, contradiction, merge};
+      si está ausente o no reconocida, se usa ``'normalize'`` sin rechazar la
+      propuesta.
+
+    Devuelve None y registra un warning si ningún candidato produce una
+    propuesta válida. Nunca lanza excepción.
+    """
+    for candidate in _iter_candidates(text):
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+
+        if not isinstance(data, dict):
+            continue
+
+        proposal = _build_proposal(data)
+        if proposal is not None:
+            return proposal
+
+    logger.warning(
+        "parse_curation_response: no se encontró ninguna propuesta válida en la respuesta"
+    )
+    return None
