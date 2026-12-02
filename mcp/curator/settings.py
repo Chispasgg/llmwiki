@@ -83,6 +83,17 @@ async def resolve_curator_config(pool, settings) -> dict:
     else:
         interval_minutes = settings.CURATOR_INTERVAL_MINUTES
 
+    # Fail-closed: si tras el fallback el intervalo sigue siendo inválido,
+    # mejor fallar ruidoso que programar un scheduler con intervalo 0.
+    # El wiring (T-010) capturará este error y dejará el curador deshabilitado.
+    if interval_minutes <= 0:
+        logger.warning(
+            "CURATOR_INTERVAL_MINUTES inválido (%d); debe ser > 0", interval_minutes
+        )
+        raise ValueError(
+            f"CURATOR_INTERVAL_MINUTES inválido: debe ser > 0, se obtuvo {interval_minutes}"
+        )
+
     # --- max_tokens (siempre de env; no es un ajuste del superadmin) ------------
     max_tokens = settings.CURATOR_LLM_MAX_TOKENS
 

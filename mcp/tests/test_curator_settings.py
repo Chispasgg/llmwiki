@@ -1,9 +1,10 @@
 """Tests para curator/settings.py — resolve_curator_config.
 
 Patrón de pool falso: pool.fetchrow retorna un dict (como hace asyncpg).
-Sin Postgres real: las tres pruebas son unitarias y autocontenidas.
+Sin Postgres real: todas las pruebas son unitarias y autocontenidas.
 """
 
+import pytest
 from dataclasses import dataclass
 from unittest.mock import AsyncMock
 
@@ -54,16 +55,16 @@ async def test_resolve_prefers_db_then_env():
         "base_url": "https://api.anthropic.com",
         "api_key": "sk-ant-secret",
     }
-    pool = _make_pool(row_full)
     settings = _FakeSettings()
-
-    cfg = await resolve_curator_config(pool, settings)
+    cfg = await resolve_curator_config(_make_pool(row_full), settings)
 
     assert cfg["provider"] == "anthropic"
     assert cfg["base_url"] == "https://api.anthropic.com"
     assert cfg["model"] == "claude-3-5-haiku-20241022"
     assert cfg["api_key"] == "sk-ant-secret"
     assert cfg["interval_minutes"] == 60
+    # max_tokens siempre de env, nunca de BD
+    assert cfg["max_tokens"] == settings.CURATOR_LLM_MAX_TOKENS
 
     # -- Fila BD con strings vacíos → cae a env --------------------------------
     row_empty = {
@@ -74,15 +75,13 @@ async def test_resolve_prefers_db_then_env():
         "base_url": "",
         "api_key": "",
     }
-    pool2 = _make_pool(row_empty)
     settings2 = _FakeSettings(
         CURATOR_PROVIDER="openai",
         CURATOR_API_URL="https://api.openai.com",
         CURATOR_MODEL="gpt-4o-mini",
         CURATOR_API_KEY="sk-env-key",
     )
-
-    cfg2 = await resolve_curator_config(pool2, settings2)
+    cfg2 = await resolve_curator_config(_make_pool(row_empty), settings2)
 
     assert cfg2["provider"] == "openai"
     assert cfg2["base_url"] == "https://api.openai.com"
@@ -90,8 +89,27 @@ async def test_resolve_prefers_db_then_env():
     assert cfg2["api_key"] == "sk-env-key"
 
 
+async def test_enabled_db_false_wins_over_env_true():
+    """BD enabled=False gana aunque settings.CURATOR_ENABLED sea True (BD manda)."""
+    from curator.settings import resolve_curator_config
+
+    row = {
+        "enabled": False,
+        "interval_minutes": 60,
+        "provider": "ollama",
+        "model": "llama3.2",
+        "base_url": "http://localhost:11434",
+        "api_key": "",
+    }
+    # env tiene enabled=True, pero BD tiene False → BD gana
+    settings = _FakeSettings(CURATOR_ENABLED=True)
+    cfg = await resolve_curator_config(_make_pool(row), settings)
+
+    assert cfg["enabled"] is False
+
+
 async def test_interval_nonpositive_falls_back():
-    """interval_minutes <= 0 en BD usa el default del entorno."""
+    """interval_minutes <= 0 o NULL en BD usa el default del entorno."""
     from curator.settings import resolve_curator_config
 
     settings = _FakeSettings(CURATOR_INTERVAL_MINUTES=90)
@@ -105,11 +123,37 @@ async def test_interval_nonpositive_falls_back():
     }
 
     # interval_minutes = 0 → debe usar 90 (env)
-    pool_zero = _make_pool({**base_row, "interval_minutes": 0})
-    cfg_zero = await resolve_curator_config(pool_zero, settings)
+    cfg_zero = await resolve_curator_config(
+        _make_pool({**base_row, "interval_minutes": 0}), settings
+    )
     assert cfg_zero["interval_minutes"] == 90
 
     # interval_minutes = -1 → debe usar 90 (env)
-    pool_neg = _make_pool({**base_row, "interval_minutes": -1})
-    cfg_neg = await resolve_curator_config(pool_neg, settings)
+    cfg_neg = await resolve_curator_config(
+        _make_pool({**base_row, "interval_minutes": -1}), settings
+    )
     assert cfg_neg["interval_minutes"] == 90
+
+    # interval_minutes = None (columna NULL en BD) → debe usar 90 (env)
+    cfg_null = await resolve_curator_config(
+        _make_pool({**base_row, "interval_minutes": None}), settings
+    )
+    assert cfg_null["interval_minutes"] == 90
+
+
+async def test_interval_env_nonpositive_raises():
+    """Si env también tiene interval_minutes <= 0 → ValueError fail-closed."""
+    from curator.settings import resolve_curator_config
+
+    settings = _FakeSettings(CURATOR_INTERVAL_MINUTES=0)
+
+    row = {
+        "enabled": True,
+        "interval_minutes": 0,  # BD también inválido → cae a env → env también 0 → error
+        "provider": "ollama",
+        "model": "llama3.2",
+        "base_url": "http://localhost:11434",
+        "api_key": "",
+    }
+    with pytest.raises(ValueError, match="CURATOR_INTERVAL_MINUTES"):
+        await resolve_curator_config(_make_pool(row), settings)
