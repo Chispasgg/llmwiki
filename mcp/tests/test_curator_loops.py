@@ -350,6 +350,44 @@ async def test_pass_unique_violation_insert_swallowed(tmp_path):
     store.set_watermark.assert_called_once()
 
 
+async def test_pass_no_insert_when_proposed_content_identical(tmp_path):
+    """When the LLM returns the same content as the document, no proposal is inserted.
+
+    The LLM may respond with the document unchanged (rationale: "no issues found").
+    Inserting such a proposal causes churn:
+      insert → approve → apply → version + 1 + updated_at bumped → doc back in queue.
+    The fix: compare proposed_content with doc["content"]; if equal, skip the insert
+    and treat the doc as resolved (watermark can advance past it).
+    """
+    # LLM returns exactly the same content as _DOC_1["content"]
+    identical_response = (
+        '{"proposed_content": "' + _DOC_1["content"] + '", '
+        '"hunks": [], "rationale": "No changes needed", "category": "normalize"}'
+    )
+    prompt_dir = _make_prompt_dir(tmp_path)
+    store = _make_store(watermark=_WATERMARK, changed_docs=[_DOC_1])
+    llm = _make_llm(response_text=identical_response)
+
+    with patch("curator.loops.PostgresVaultFS") as mock_fs_cls:
+        mock_fs_cls.return_value = _make_fs()
+        count = await run_curation_pass(
+            pool=None,
+            kb_row=_KB_ROW,
+            store=store,
+            llm=llm,
+            prompt_dir=prompt_dir,
+            settings=_CURATOR_CFG,
+        )
+
+    # No proposal inserted (no change to apply).
+    assert count == 0
+    store.insert_proposal.assert_not_called()
+    # Doc treated as resolved → watermark advances to cutoff (not stuck at _WATERMARK).
+    store.set_watermark.assert_called_once()
+    new_wm = store.set_watermark.call_args.args[1]
+    assert new_wm > _WATERMARK
+
+
 # ---------------------------------------------------------------------------
 # Tests — CuratorProposalStore.insert_proposal UniqueViolation narrowing
 # ---------------------------------------------------------------------------

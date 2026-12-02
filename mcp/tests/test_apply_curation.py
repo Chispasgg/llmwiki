@@ -242,21 +242,60 @@ async def test_apply_non_wiki_does_not_snapshot_history(monkeypatch):
 
 
 async def test_apply_archived_doc_returns_archived(monkeypatch):
-    """Document was archived after the proposal was generated → archived, nothing written.
+    """Document was archived after the proposal was generated → archived, proposal → stale.
 
     Archiving does not bump ``version``, so the CAS guard cannot detect it. An
     explicit check after locking the document is the only reliable safeguard.
+    The proposal is marked stale so it exits the approved queue permanently;
+    without this it would be re-selected every apply pass forever.
     """
     archived_doc = {**_MATCHING_DOC, "archived": True}
-    # Only the document lock is taken; proposal is never locked (early return).
+    # Only the document lock is taken; proposal is never locked under FOR UPDATE (early return).
     pool, conn = _build_pool(_PRE_CHECK_APPROVED, [archived_doc])
     svc = _svc(monkeypatch, pool)
     result = await svc.apply_curation(_PROPOSAL_ID)
     assert result == {"ok": False, "reason": "archived"}
-    # The document and proposal must NOT be touched.
     executed = " ".join(c.args[0] for c in conn.execute.call_args_list)
+    # Document and history must NOT be touched.
     assert "INSERT INTO document_history" not in executed
     assert "version = version + 1" not in executed
+    # Proposal must be marked stale to exit the approved queue.
+    assert "stale" in executed
+
+
+async def test_apply_kb_mismatch_marks_stale(monkeypatch):
+    """KB mismatch (proposal.kb_id ≠ document.knowledge_base_id) → proposal → stale.
+
+    Without stale marking the proposal stays in the approved queue and is
+    re-attempted on every apply pass.
+    """
+    different_kb_doc = {**_MATCHING_DOC, "knowledge_base_id": "other-kb-id"}
+    pool, conn = _build_pool(
+        _PRE_CHECK_APPROVED, [different_kb_doc, _APPROVED_PROPOSAL_LOCKED]
+    )
+    svc = _svc(monkeypatch, pool)
+    result = await svc.apply_curation(_PROPOSAL_ID)
+    assert result == {"ok": False, "reason": "kb_mismatch"}
+    executed = " ".join(c.args[0] for c in conn.execute.call_args_list)
+    assert "stale" in executed
+    assert "INSERT INTO document_history" not in executed
+
+
+async def test_apply_missing_doc_marks_stale(monkeypatch):
+    """Document physically deleted after proposal was generated → proposal → stale.
+
+    Without stale marking the proposal stays in the approved queue forever
+    (it passes the pre-check since the proposal still exists, but the locked
+    SELECT finds no row).
+    """
+    # conn.fetchrow returns None for the locked document SELECT.
+    pool, conn = _build_pool(_PRE_CHECK_APPROVED, [None])
+    svc = _svc(monkeypatch, pool)
+    result = await svc.apply_curation(_PROPOSAL_ID)
+    assert result == {"ok": False, "reason": "not_found"}
+    executed = " ".join(c.args[0] for c in conn.execute.call_args_list)
+    assert "stale" in executed
+    assert "INSERT INTO document_history" not in executed
 
 
 # ---------------------------------------------------------------------------

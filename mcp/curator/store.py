@@ -59,6 +59,7 @@ class CuratorProposalStore:
               AND updated_at > $2
               AND updated_at <= $3
               AND NOT archived
+              AND status = 'ready'
             ORDER BY updated_at ASC
             """,
             kb_id,

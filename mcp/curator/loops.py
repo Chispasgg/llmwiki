@@ -138,6 +138,16 @@ async def run_curation_pass(
                 # LLM devolvió texto no parseable: no se crashea el bucle.
                 logger.warning("curator: LLM response not parseable for doc %s", doc_id)
                 # Doc no resuelto: no se puede avanzar el watermark más allá.
+            elif proposal.proposed_content == (doc.get("content") or ""):
+                # El LLM no detectó cambios (devolvió el contenido idéntico): no insertar.
+                # Se trata como doc resuelto para que el watermark pueda avanzar.
+                # Sin este guard: se insertaría una propuesta sin cambio real → al aprobarla
+                # sube version+updated_at → el doc vuelve a ser candidato → churn infinito.
+                logger.debug(
+                    "curator: LLM returned unchanged content for doc %s (skipped)",
+                    doc_id,
+                )
+                resolved = True
             else:
                 result = await store.insert_proposal(
                     kb_id=kb_id,

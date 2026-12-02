@@ -555,11 +555,22 @@ class PostgresVaultFS(VaultFS):
                 )
                 if doc is None:
                     # FK should prevent this, but be defensive.
+                    # Mark stale so the proposal leaves the approved queue permanently;
+                    # without this it would be re-selected every apply pass.
+                    await conn.execute(
+                        "UPDATE curation_proposals SET status = 'stale' WHERE id = $1",
+                        proposal_id,
+                    )
                     return {"ok": False, "reason": "not_found"}
 
                 # Guard: document may have been archived after the proposal was generated.
                 # Archiving does not bump version, so the CAS check below cannot detect it.
+                # Mark stale so the proposal exits the approved queue permanently.
                 if doc["archived"]:
+                    await conn.execute(
+                        "UPDATE curation_proposals SET status = 'stale' WHERE id = $1",
+                        proposal_id,
+                    )
                     return {"ok": False, "reason": "archived"}
 
                 doc_path = doc["path"] or ""
@@ -582,7 +593,12 @@ class PostgresVaultFS(VaultFS):
                 # 3. KB authorization.
                 # Codex finding: kb_id FKs on curation_proposals and documents are
                 # independent paths -- the DB does not enforce their equality.
+                # Mark stale so the proposal exits the approved queue permanently.
                 if str(doc["knowledge_base_id"]) != kb_id:
+                    await conn.execute(
+                        "UPDATE curation_proposals SET status = 'stale' WHERE id = $1",
+                        proposal_id,
+                    )
                     return {"ok": False, "reason": "kb_mismatch"}
 
                 # 4. CAS version check: detect page edits between generation and approval.
