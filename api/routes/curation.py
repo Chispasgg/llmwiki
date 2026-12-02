@@ -1,0 +1,261 @@
+"""REST API routes for the curation proposals system (hosted mode only).
+
+Endpoints:
+  GET  /v1/kb/{kb_id}/proposals          — list pending proposals (editor+)
+  GET  /v1/proposals/{proposal_id}       — proposal detail inc. diff (editor+ on the KB)
+  POST /v1/proposals/{proposal_id}/approve  — approve → 'approved' (editor+)
+  POST /v1/proposals/{proposal_id}/reject   — reject → 'rejected' (editor+)
+  POST /v1/kb/{kb_id}/curate-backlog     — reset watermark to epoch (editor+)
+  GET  /v1/curator/settings              — read curator settings (superadmin only)
+  PUT  /v1/curator/settings              — update curator settings (superadmin only)
+
+Permission model (editor+) mirrors api/services/hosted.py:706,719-729 (verify_document):
+  - KB owner
+  - Superadmin
+  - User with kb_shares.access_level = 'editor' on the KB
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from deps import get_user_id, require_superadmin
+from services.curation_store import CurationStore
+
+router = APIRouter(tags=["curation"])
+
+
+# ── Pydantic models ──────────────────────────────────────────────────────────
+
+
+class CuratorSettingsOut(BaseModel):
+    enabled: bool
+    interval_minutes: int
+    provider: str | None
+    model: str | None
+    base_url: str | None
+    # api_key intentionally excluded — never sent to the client
+    updated_at: datetime | None
+    updated_by: str | None
+
+
+class CuratorSettingsIn(BaseModel):
+    enabled: bool | None = Field(None, description="Enable/disable the curator loop")
+    interval_minutes: int | None = Field(
+        None, description="Minutes between curation passes (default 120)"
+    )
+    provider: str | None = Field(
+        None, description="LLM provider identifier (ollama, openai_compat, anthropic)"
+    )
+    model: str | None = Field(None, description="LLM model name")
+    base_url: str | None = Field(None, description="Provider base URL")
+    api_key: str | None = Field(None, description="API key for the LLM provider")
+
+
+# ── Permission helpers ───────────────────────────────────────────────────────
+
+
+async def _is_superadmin(pool: Any, user_id: str) -> bool:
+    """Return True if user has superadmin role.
+
+    Defined here to avoid importing the private helper from deps.py.
+    Replicates deps._is_superadmin exactly.
+    """
+    if pool is None:
+        return False
+    row = await pool.fetchrow(
+        "SELECT role FROM users WHERE id = $1 AND is_active = true", user_id
+    )
+    return bool(row and row["role"] == "superadmin")
+
+
+async def _require_kb_editor(
+    pool: Any,
+    kb_id: str,
+    user_id: str,
+    is_sa: bool,
+) -> None:
+    """Raise HTTPException(403) unless user is editor+ on the KB.
+
+    Editor+ = KB owner, superadmin, or kb_shares.access_level = 'editor'.
+    SQL pattern mirrors api/services/hosted.py:706,719-729 (verify_document).
+    """
+    if is_sa:
+        row = await pool.fetchrow(
+            "SELECT id FROM knowledge_bases WHERE id = $1::uuid",
+            kb_id,
+        )
+    else:
+        row = await pool.fetchrow(
+            "SELECT kb.id FROM knowledge_bases kb "
+            "WHERE kb.id = $1::uuid "
+            "AND (kb.user_id = $2::uuid "
+            "     OR EXISTS (SELECT 1 FROM kb_shares ks "
+            "                WHERE ks.kb_id = kb.id AND ks.shared_with = $2::uuid "
+            "                AND ks.access_level = 'editor'))",
+            kb_id,
+            user_id,
+        )
+    if not row:
+        raise HTTPException(
+            status_code=403,
+            detail={"message": "Editor access required on this knowledge base"},
+        )
+
+
+# ── Proposal endpoints ───────────────────────────────────────────────────────
+
+
+@router.get("/v1/kb/{kb_id}/proposals")
+async def list_kb_proposals(
+    kb_id: UUID,
+    request: Request,
+    user_id: Annotated[str, Depends(get_user_id)],
+):
+    """List pending curation proposals for a knowledge base (editor+ required)."""
+    pool = request.app.state.pool
+    is_sa = await _is_superadmin(pool, user_id)
+    await _require_kb_editor(pool, str(kb_id), user_id, is_sa)
+    store = CurationStore(pool)
+    return await store.list_pending(str(kb_id))
+
+
+@router.get("/v1/proposals/{proposal_id}")
+async def get_proposal_detail(
+    proposal_id: UUID,
+    request: Request,
+    user_id: Annotated[str, Depends(get_user_id)],
+):
+    """Return proposal detail including diff and rationale (editor+ on the KB required)."""
+    pool = request.app.state.pool
+    store = CurationStore(pool)
+    proposal = await store.get_proposal(str(proposal_id))
+    if proposal is None:
+        raise HTTPException(status_code=404, detail={"message": "Proposal not found"})
+    is_sa = await _is_superadmin(pool, user_id)
+    await _require_kb_editor(pool, str(proposal["kb_id"]), user_id, is_sa)
+    return proposal
+
+
+@router.post("/v1/proposals/{proposal_id}/approve", status_code=200)
+async def approve_proposal(
+    proposal_id: UUID,
+    request: Request,
+    user_id: Annotated[str, Depends(get_user_id)],
+):
+    """Mark a proposal as approved (editor+ required).
+
+    Transitions status from 'pending' to 'approved'.
+    The curator MCP loop (T-009) is responsible for the actual application.
+    """
+    pool = request.app.state.pool
+    store = CurationStore(pool)
+    proposal = await store.get_proposal(str(proposal_id))
+    if proposal is None:
+        raise HTTPException(status_code=404, detail={"message": "Proposal not found"})
+    is_sa = await _is_superadmin(pool, user_id)
+    await _require_kb_editor(pool, str(proposal["kb_id"]), user_id, is_sa)
+    updated = await store.set_status(str(proposal_id), "approved", decided_by=user_id)
+    if not updated:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "Proposal is not in a pending state"},
+        )
+    return {"id": str(proposal_id), "status": "approved"}
+
+
+@router.post("/v1/proposals/{proposal_id}/reject", status_code=200)
+async def reject_proposal(
+    proposal_id: UUID,
+    request: Request,
+    user_id: Annotated[str, Depends(get_user_id)],
+):
+    """Mark a proposal as rejected (editor+ required).
+
+    Transitions status from 'pending' to 'rejected'.
+    """
+    pool = request.app.state.pool
+    store = CurationStore(pool)
+    proposal = await store.get_proposal(str(proposal_id))
+    if proposal is None:
+        raise HTTPException(status_code=404, detail={"message": "Proposal not found"})
+    is_sa = await _is_superadmin(pool, user_id)
+    await _require_kb_editor(pool, str(proposal["kb_id"]), user_id, is_sa)
+    updated = await store.set_status(str(proposal_id), "rejected", decided_by=user_id)
+    if not updated:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "Proposal is not in a pending state"},
+        )
+    return {"id": str(proposal_id), "status": "rejected"}
+
+
+@router.post("/v1/kb/{kb_id}/curate-backlog", status_code=200)
+async def curate_backlog(
+    kb_id: UUID,
+    request: Request,
+    user_id: Annotated[str, Depends(get_user_id)],
+):
+    """Reset the curation watermark to epoch so the next curator pass re-processes all documents.
+
+    Only affects the specified KB. The actual re-curation is handled
+    asynchronously by the curator MCP loop when it next runs.
+    """
+    pool = request.app.state.pool
+    is_sa = await _is_superadmin(pool, user_id)
+    await _require_kb_editor(pool, str(kb_id), user_id, is_sa)
+    store = CurationStore(pool)
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    # reset_watermark forces the value without GREATEST, so epoch always wins
+    # even when the current watermark is ahead (e.g. now()).
+    await store.reset_watermark(str(kb_id), epoch)
+    return {"kb_id": str(kb_id), "queued": True}
+
+
+# ── Curator settings endpoints (superadmin only) ─────────────────────────────
+
+
+@router.get("/v1/curator/settings", response_model=CuratorSettingsOut)
+async def get_curator_settings(
+    _sa: Annotated[str, Depends(require_superadmin)],
+    request: Request,
+):
+    """Return current curator settings. api_key is never included in the response."""
+    pool = request.app.state.pool
+    store = CurationStore(pool)
+    row = await store.get_settings()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Curator settings not configured"},
+        )
+    row.pop("api_key", None)  # never expose to client
+    return row
+
+
+@router.put("/v1/curator/settings", response_model=CuratorSettingsOut, status_code=200)
+async def update_curator_settings(
+    body: CuratorSettingsIn,
+    _sa: Annotated[str, Depends(require_superadmin)],
+    request: Request,
+):
+    """Update curator settings (superadmin only). Returns the updated settings without api_key."""
+    pool = request.app.state.pool
+    store = CurationStore(pool)
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    if updates:
+        updates["updated_by"] = _sa
+        await store.update_settings(**updates)
+    row = await store.get_settings()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "Curator settings not configured"},
+        )
+    row.pop("api_key", None)
+    return row

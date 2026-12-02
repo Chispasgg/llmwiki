@@ -270,6 +270,27 @@ class CurationStore:
             ts,
         )
 
+    async def reset_watermark(self, kb_id: str, ts: datetime) -> None:
+        """Fuerza el watermark a `ts` sin usar GREATEST (el valor siempre gana).
+
+        Usar exclusivamente para el backlog bajo demanda (curate-backlog), donde
+        el objetivo es retroceder la marca hacia el pasado para que el próximo
+        pase del curador reprocese todos los documentos existentes de la KB.
+
+        NO usar para pases concurrentes: ese caso usa set_watermark (GREATEST)
+        para que el avance nunca retroceda ante race conditions.
+        """
+        await self._pool.execute(
+            """
+            INSERT INTO curation_watermark (kb_id, last_curated_at)
+            VALUES ($1::uuid, $2)
+            ON CONFLICT (kb_id) DO UPDATE
+                SET last_curated_at = EXCLUDED.last_curated_at
+            """,
+            kb_id,
+            ts,
+        )
+
     # ------------------------------------------------------------------
     # Configuración del curador (singleton)
     # ------------------------------------------------------------------
