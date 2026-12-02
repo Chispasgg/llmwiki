@@ -36,24 +36,34 @@ class CuratorProposalStore:
     # Documentos modificados desde la marca de agua
     # ------------------------------------------------------------------
 
-    async def docs_changed_since(self, kb_id: str, since: datetime) -> list[dict]:
-        """Devuelve documentos de una KB con updated_at > since.
+    async def docs_changed_since(
+        self, kb_id: str, since: datetime, cutoff: datetime
+    ) -> list[dict]:
+        """Devuelve documentos de una KB con updated_at en (since, cutoff].
 
-        Incluye title y content (a diferencia de la versión en api/) para que
-        el bucle del curador pueda construir el contexto del prompt sin consultas
-        adicionales. Solo documentos no archivados.
+        El parámetro ``cutoff`` debe capturarse ANTES de esta llamada para evitar
+        la ventana de pérdida de datos: docs editados mientras se procesa el pase
+        quedarían dentro del rango procesado pero no habrían sido incluidos en el
+        fetch, y serían silenciosamente omitidos al avanzar el watermark a now().
+
+        Incluye title, content y updated_at (a diferencia de la versión en api/)
+        para que el bucle pueda construir el contexto del prompt y avanzar el
+        watermark conservadoramente, sin consultas adicionales.
+        Solo documentos no archivados.
         """
         rows = await self._pool.fetch(
             """
-            SELECT id, path, title, content, version
+            SELECT id, path, title, content, version, updated_at
             FROM documents
             WHERE knowledge_base_id = $1::uuid
               AND updated_at > $2
+              AND updated_at <= $3
               AND NOT archived
             ORDER BY updated_at ASC
             """,
             kb_id,
             since,
+            cutoff,
         )
         return [dict(r) for r in rows]
 
@@ -123,7 +133,13 @@ class CuratorProposalStore:
                 prompt_version,
             )
             return dict(row) if row is not None else None
-        except asyncpg.exceptions.UniqueViolationError:
+        except asyncpg.exceptions.UniqueViolationError as e:
+            # Solo absorber la violación del índice parcial uq_open_proposal
+            # (un documento no puede tener dos propuestas abiertas simultáneamente).
+            # Cualquier otra UniqueViolationError (ej. PK duplicada por bug de lógica)
+            # es un error inesperado que debe propagarse.
+            if e.constraint_name != "uq_open_proposal":
+                raise
             logger.debug(
                 "curator store: proposal already exists for document %s (skipped)",
                 document_id,

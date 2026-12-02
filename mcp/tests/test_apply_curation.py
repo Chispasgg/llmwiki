@@ -53,6 +53,7 @@ _MATCHING_DOC = {
     "version": 5,
     "knowledge_base_id": _KB_ID,
     "path": "/wiki/page.md",
+    "archived": False,
 }
 
 
@@ -238,6 +239,24 @@ async def test_apply_non_wiki_does_not_snapshot_history(monkeypatch):
     executed = " ".join(c.args[0] for c in conn.execute.call_args_list)
     assert "INSERT INTO document_history" not in executed
     assert "version = version + 1" in executed  # document IS still updated
+
+
+async def test_apply_archived_doc_returns_archived(monkeypatch):
+    """Document was archived after the proposal was generated → archived, nothing written.
+
+    Archiving does not bump ``version``, so the CAS guard cannot detect it. An
+    explicit check after locking the document is the only reliable safeguard.
+    """
+    archived_doc = {**_MATCHING_DOC, "archived": True}
+    # Only the document lock is taken; proposal is never locked (early return).
+    pool, conn = _build_pool(_PRE_CHECK_APPROVED, [archived_doc])
+    svc = _svc(monkeypatch, pool)
+    result = await svc.apply_curation(_PROPOSAL_ID)
+    assert result == {"ok": False, "reason": "archived"}
+    # The document and proposal must NOT be touched.
+    executed = " ".join(c.args[0] for c in conn.execute.call_args_list)
+    assert "INSERT INTO document_history" not in executed
+    assert "version = version + 1" not in executed
 
 
 # ---------------------------------------------------------------------------

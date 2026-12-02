@@ -13,7 +13,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import asyncpg.exceptions
+import pytest
+
 from curator.loops import run_apply_pass, run_curation_pass
+from curator.store import CuratorProposalStore
 
 
 # ---------------------------------------------------------------------------
@@ -29,12 +33,19 @@ _PROPOSAL_ID_2 = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
 _KB_ROW = {"id": _KB_ID, "user_id": _USER_ID, "slug": "test-kb"}
 
+_WATERMARK = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+# updated_at values strictly after _WATERMARK (simulating docs changed in this window)
+_DOC_1_UPDATED_AT = datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc)
+_DOC_2_UPDATED_AT = datetime(2026, 12, 1, 2, 0, 0, tzinfo=timezone.utc)
+
 _DOC_1 = {
     "id": _DOC_ID_1,
     "path": "/wiki/page-1.md",
     "title": "Page 1",
     "content": "Some content about page 1.",
     "version": 3,
+    "updated_at": _DOC_1_UPDATED_AT,
 }
 
 _DOC_2 = {
@@ -43,9 +54,8 @@ _DOC_2 = {
     "title": "Page 2",
     "content": "Some content about page 2.",
     "version": 7,
+    "updated_at": _DOC_2_UPDATED_AT,
 }
-
-_WATERMARK = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
 
 _CURATOR_CFG = {
     "enabled": True,
@@ -146,6 +156,76 @@ async def test_pass_creates_pending_for_changed_doc(tmp_path):
     assert kw["provider"] == "ollama"
     assert kw["model"] == "llama3"
     assert kw["proposed_content"] == "Improved content"
+    # Watermark must always be advanced at the end of the pass.
+    store.set_watermark.assert_called_once()
+
+
+async def test_pass_cutoff_captured_before_docs_fetch(tmp_path):
+    """docs_changed_since is called with an upper bound (cutoff) captured before the query.
+
+    Docs edited during the pass (updated_at > cutoff) are excluded from this pass
+    and picked up on the next one, preventing the data-loss window that existed
+    when the watermark was set to now() at the END of the pass.
+    """
+    prompt_dir = _make_prompt_dir(tmp_path)
+    store = _make_store(watermark=_WATERMARK, changed_docs=[])
+
+    with patch("curator.loops.PostgresVaultFS") as mock_fs_cls:
+        mock_fs_cls.return_value = _make_fs()
+        await run_curation_pass(
+            pool=None,
+            kb_row=_KB_ROW,
+            store=store,
+            llm=_make_llm(),
+            prompt_dir=prompt_dir,
+            settings=_CURATOR_CFG,
+        )
+
+    # Must be called with 3 positional args: kb_id, since (watermark), cutoff
+    store.docs_changed_since.assert_called_once()
+    args = store.docs_changed_since.call_args.args
+    assert len(args) == 3, (
+        f"Expected 3 args (kb_id, since, cutoff), got {len(args)}: {args}"
+    )
+    kb_id_arg, since_arg, cutoff_arg = args
+    assert kb_id_arg == _KB_ID
+    assert since_arg == _WATERMARK  # since = previous watermark
+    # cutoff must be strictly after watermark and not in the future
+    assert since_arg < cutoff_arg
+    assert cutoff_arg <= datetime.now(timezone.utc)
+
+
+async def test_pass_watermark_stops_at_first_unresolved_doc(tmp_path):
+    """Watermark does not advance past the first unresolved document.
+
+    Scenario: DOC_1 (resolved: proposal created), DOC_2 (unresolved: open proposal).
+    Expected: set_watermark is called with DOC_1's updated_at, not cutoff.
+
+    This guarantees DOC_2 (and any docs after it) are retried on the next pass.
+    """
+    prompt_dir = _make_prompt_dir(tmp_path)
+    store = _make_store(watermark=_WATERMARK, changed_docs=[_DOC_1, _DOC_2])
+    # DOC_1: no open proposal, DOC_2: open proposal (unresolved)
+    store.has_open_proposal = AsyncMock(side_effect=[False, True])
+    llm = _make_llm()
+
+    with patch("curator.loops.PostgresVaultFS") as mock_fs_cls:
+        mock_fs_cls.return_value = _make_fs()
+        count = await run_curation_pass(
+            pool=None,
+            kb_row=_KB_ROW,
+            store=store,
+            llm=llm,
+            prompt_dir=prompt_dir,
+            settings=_CURATOR_CFG,
+        )
+
+    # Proposal created for DOC_1 only
+    assert count == 1
+    store.set_watermark.assert_called_once()
+    # Watermark must stop at DOC_1's updated_at — NOT cutoff (would skip DOC_2 on retry)
+    wm_arg = store.set_watermark.call_args.args[1]
+    assert wm_arg == _DOC_1_UPDATED_AT
 
 
 async def test_pass_skips_doc_with_open_proposal(tmp_path):
@@ -187,16 +267,15 @@ async def test_pass_skips_on_malformed_llm_response(tmp_path):
             settings=_CURATOR_CFG,
         )
 
-    # No crash, no proposal inserted, watermark still advanced
+    # No crash, no proposal inserted, watermark call still made
     assert count == 0
     store.insert_proposal.assert_not_called()
     store.set_watermark.assert_called_once()
 
 
 async def test_pass_advances_watermark_after_processing(tmp_path):
-    """set_watermark is called with a timestamp newer than the previous watermark."""
+    """set_watermark is called after the pass, even when no docs changed."""
     prompt_dir = _make_prompt_dir(tmp_path)
-    # No changed docs — simple watermark advance
     store = _make_store(watermark=_WATERMARK, changed_docs=[])
 
     with patch("curator.loops.PostgresVaultFS") as mock_fs_cls:
@@ -211,7 +290,7 @@ async def test_pass_advances_watermark_after_processing(tmp_path):
         )
 
     store.set_watermark.assert_called_once()
-    # Verify new timestamp is strictly after original watermark
+    # With no docs, all resolved → watermark advances to cutoff (> _WATERMARK)
     new_ts = store.set_watermark.call_args.args[1]
     assert new_ts > _WATERMARK
 
@@ -245,14 +324,14 @@ async def test_pass_watermark_none_sets_now_and_returns_zero(tmp_path):
 
 
 async def test_pass_unique_violation_insert_swallowed(tmp_path):
-    """When insert_proposal returns None (simulated UniqueViolation), no crash and not counted.
+    """When insert_proposal returns None (absorbed UniqueViolation), no crash and not counted.
 
-    The store already absorbs asyncpg.UniqueViolationError and returns None;
-    the loop must handle None gracefully (not count it as a created proposal).
+    The store absorbs only uq_open_proposal violations and returns None;
+    the loop treats None as 'not resolved' (watermark does not advance past this doc).
     """
     prompt_dir = _make_prompt_dir(tmp_path)
     store = _make_store(watermark=_WATERMARK, changed_docs=[_DOC_1])
-    store.insert_proposal = AsyncMock(return_value=None)  # UniqueViolation path
+    store.insert_proposal = AsyncMock(return_value=None)  # uq_open_proposal path
     llm = _make_llm()
 
     with patch("curator.loops.PostgresVaultFS") as mock_fs_cls:
@@ -266,9 +345,77 @@ async def test_pass_unique_violation_insert_swallowed(tmp_path):
             settings=_CURATOR_CFG,
         )
 
-    # None return → not counted, no crash, watermark advanced
+    # None return → not counted, no crash, watermark call made (but not advancing past this doc)
     assert count == 0
     store.set_watermark.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Tests — CuratorProposalStore.insert_proposal UniqueViolation narrowing
+# ---------------------------------------------------------------------------
+
+
+class _UqOpenProposalViolation(asyncpg.exceptions.UniqueViolationError):
+    """Fake UniqueViolationError with constraint_name == 'uq_open_proposal'."""
+
+    @property
+    def constraint_name(self):
+        return "uq_open_proposal"
+
+
+class _PkViolation(asyncpg.exceptions.UniqueViolationError):
+    """Fake UniqueViolationError with a different constraint (simulates PK violation)."""
+
+    @property
+    def constraint_name(self):
+        return "curation_proposals_pkey"
+
+
+def _store_with_pool_raising(exc):
+    """Return a CuratorProposalStore whose pool.fetchrow raises exc."""
+    pool = MagicMock()
+    pool.fetchrow = AsyncMock(side_effect=exc)
+    return CuratorProposalStore(pool)
+
+
+async def test_store_insert_swallows_uq_open_proposal_violation():
+    """insert_proposal returns None when the uq_open_proposal unique index fires."""
+    store = _store_with_pool_raising(_UqOpenProposalViolation())
+    result = await store.insert_proposal(
+        kb_id=_KB_ID,
+        document_id=_DOC_ID_1,
+        proposed_content="content",
+        hunks=[],
+        rationale="reason",
+        category="normalize",
+        base_version=1,
+        provider="ollama",
+        model="llama3",
+        prompt_version="abc123",
+    )
+    assert result is None
+
+
+async def test_store_insert_reraises_other_unique_violation():
+    """insert_proposal re-raises UniqueViolationError for constraints other than uq_open_proposal.
+
+    A PK violation signals a programming error (duplicate UUID) and must not be silently
+    discarded by the same guard intended for the concurrent-proposal race condition.
+    """
+    store = _store_with_pool_raising(_PkViolation())
+    with pytest.raises(asyncpg.exceptions.UniqueViolationError):
+        await store.insert_proposal(
+            kb_id=_KB_ID,
+            document_id=_DOC_ID_1,
+            proposed_content="content",
+            hunks=[],
+            rationale="reason",
+            category="normalize",
+            base_version=1,
+            provider="ollama",
+            model="llama3",
+            prompt_version="abc123",
+        )
 
 
 # ---------------------------------------------------------------------------

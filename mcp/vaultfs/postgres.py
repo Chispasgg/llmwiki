@@ -549,13 +549,18 @@ class PostgresVaultFS(VaultFS):
             async with conn.transaction():
                 # 1. Lock the DOCUMENT first (matches ON DELETE CASCADE order).
                 doc = await conn.fetchrow(
-                    "SELECT content, version, knowledge_base_id, path "
+                    "SELECT content, version, knowledge_base_id, path, archived "
                     "FROM documents WHERE id = $1 FOR UPDATE",
                     doc_id,
                 )
                 if doc is None:
                     # FK should prevent this, but be defensive.
                     return {"ok": False, "reason": "not_found"}
+
+                # Guard: document may have been archived after the proposal was generated.
+                # Archiving does not bump version, so the CAS check below cannot detect it.
+                if doc["archived"]:
+                    return {"ok": False, "reason": "archived"}
 
                 doc_path = doc["path"] or ""
                 is_wiki = doc_path.startswith("/wiki/")
