@@ -211,6 +211,24 @@ async def test_list_pending_queries_by_kb_id():
     assert arg == _KB_ID
 
 
+async def test_list_pending_normalizes_hunks_str_to_list():
+    """list_pending applies _decode_hunks so callers always receive a list.
+
+    asyncpg may return JSONB columns as a JSON string rather than a decoded
+    Python object. list_pending must normalize this, just as get_proposal does.
+    """
+    import json
+
+    raw_hunks = json.dumps([{"op": "replace", "path": "/0"}])
+    rows = [_proposal_row(hunks=raw_hunks)]
+    store = CurationStore(_pool(fetch_value=rows))
+    result = await store.list_pending(_KB_ID)
+    assert isinstance(result[0]["hunks"], list), (
+        f"Expected list, got {type(result[0]['hunks'])!r}"
+    )
+    assert result[0]["hunks"] == [{"op": "replace", "path": "/0"}]
+
+
 # ---------------------------------------------------------------------------
 # set_status — guard de estado
 # ---------------------------------------------------------------------------

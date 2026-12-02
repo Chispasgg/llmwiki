@@ -427,3 +427,40 @@ async def test_curate_backlog_watermark_retrocedes_to_epoch():
     mock_store.set_watermark.assert_not_called()
     assert result["kb_id"] == _KB_ID
     assert result["queued"] is True
+
+
+# ---------------------------------------------------------------------------
+# PUT /v1/curator/settings — provider validation
+# ---------------------------------------------------------------------------
+
+
+def test_settings_provider_unknown_rejected_by_pydantic():
+    """CuratorSettingsIn rejects provider values not in {ollama, openai, anthropic}.
+
+    Pydantic raises ValidationError for unknown providers before the handler runs,
+    which FastAPI translates to a 422 Unprocessable Entity.
+    """
+    from pydantic import ValidationError
+
+    from routes.curation import CuratorSettingsIn
+
+    with pytest.raises(ValidationError) as exc_info:
+        CuratorSettingsIn(provider="openai_compat")
+
+    errors = exc_info.value.errors()
+    assert any(e["loc"] == ("provider",) for e in errors), (
+        f"Expected validation error on 'provider', got: {errors}"
+    )
+
+
+def test_settings_provider_valid_values_accepted():
+    """CuratorSettingsIn accepts all three valid providers without raising."""
+    from routes.curation import CuratorSettingsIn
+
+    for provider in ("ollama", "openai", "anthropic"):
+        m = CuratorSettingsIn(provider=provider)
+        assert m.provider == provider, f"Expected {provider!r}, got {m.provider!r}"
+
+    # None is also valid (optional field)
+    m = CuratorSettingsIn(provider=None)
+    assert m.provider is None

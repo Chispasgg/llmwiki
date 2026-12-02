@@ -18,7 +18,7 @@ Permission model (editor+) mirrors api/services/hosted.py:706,719-729 (verify_do
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -80,8 +80,8 @@ class CuratorSettingsIn(BaseModel):
     interval_minutes: int | None = Field(
         None, gt=0, description="Minutes between curation passes (default 120)"
     )
-    provider: str | None = Field(
-        None, description="LLM provider identifier (ollama, openai_compat, anthropic)"
+    provider: Literal["ollama", "openai", "anthropic"] | None = Field(
+        None, description="LLM provider identifier (ollama, openai, anthropic)"
     )
     model: str | None = Field(None, description="LLM model name")
     base_url: str | None = Field(None, description="Provider base URL")

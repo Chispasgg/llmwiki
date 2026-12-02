@@ -146,7 +146,12 @@ class CurationStore:
             """,
             kb_id,
         )
-        return [dict(r) for r in rows]
+        result = []
+        for r in rows:
+            row = dict(r)
+            row["hunks"] = _decode_hunks(row.get("hunks"))
+            result.append(row)
+        return result
 
     async def set_status(
         self,
