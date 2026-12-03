@@ -196,6 +196,33 @@ export interface CuratorSettings {
   provider: string | null;
   model: string | null;
   base_url: string | null;
+  /** Parámetros de ajuste guardados (temperature, max_tokens, etc.). */
+  params: Record<string, number>;
   updated_at: string | null;
   updated_by: string | null;
+}
+
+/** Especificación de un parámetro de ajuste de un proveedor (viene del catálogo). */
+export interface CuratorParamSpec {
+  name: string;
+  label: string;
+  /** Tipo numérico del parámetro: 'float' | 'int'. */
+  type: 'float' | 'int';
+  min: number;
+  max: number;
+  step: number;
+  default: number;
+}
+
+/** Bloque de un proveedor concreto dentro del catálogo. */
+export interface CuratorProviderSpec {
+  label: string;
+  base_url_default: string;
+  needs_api_key: boolean;
+  params: CuratorParamSpec[];
+}
+
+/** Respuesta de GET /v1/curator/providers. */
+export interface CuratorProvidersCatalog {
+  providers: Record<string, CuratorProviderSpec>;
 }
