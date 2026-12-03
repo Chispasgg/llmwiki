@@ -77,6 +77,9 @@ class Settings(BaseSettings):
     LATEX_TEMPLATES_DIR: str = "/app/config/tex_templates"
 
     CURATOR_PROVIDERS_FILE: str = "config/curator/providers.yaml"
+    CURATOR_MODELS_TIMEOUT: float = (
+        10.0  # seconds; timeout for live model-list requests
+    )
 
     # Proveedor de generación de chat (vacío = chat deshabilitado).
     # Valores esperados: "" | "ollama" | "openai"

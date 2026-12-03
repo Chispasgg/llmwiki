@@ -749,3 +749,294 @@ async def test_put_settings_empty_api_key_not_forwarded():
             f"api_key ({label!r}) must NOT be forwarded to update_settings; "
             f"got kwargs={call_kwargs!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/curator/models — Ollama: returns name list, no auth headers
+# ---------------------------------------------------------------------------
+
+_OLLAMA_SCHEMA = {
+    "auth": {"mode": "none"},
+    "models_path": "/api/tags",
+    "models_response": "models[].name",
+}
+_OPENAI_SCHEMA = {
+    "auth": {"mode": "bearer"},
+    "models_path": "/v1/models",
+    "models_response": "data[].id",
+}
+_ANTHROPIC_SCHEMA = {
+    "auth": {
+        "mode": "x-api-key",
+        "extra_headers": {"anthropic-version": "2023-06-01"},
+    },
+    "models_path": "/v1/models",
+    "models_response": "data[].id",
+}
+
+
+async def test_list_models_ollama_returns_names_no_auth():
+    """POST /v1/curator/models with Ollama returns model names and sends no auth headers.
+
+    Ollama uses auth.mode=none so Authorization and x-api-key must be absent.
+    Response {"models":[{"name":"llama3.2"}]} → {"models":["llama3.2"]}.
+    """
+    from unittest.mock import MagicMock, patch
+
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.is_success = True
+    mock_response.json.return_value = {"models": [{"name": "llama3.2"}]}
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
+    mock_client.get.return_value = mock_response
+
+    pool = AsyncMock()
+    request = _make_request(pool)
+
+    with (
+        patch("routes.curation.provider_schema", return_value=_OLLAMA_SCHEMA),
+        patch("httpx.AsyncClient", return_value=mock_client),
+    ):
+        from routes.curation import ListModelsIn, list_provider_models
+
+        result = await list_provider_models(
+            body=ListModelsIn(provider="ollama", base_url="http://localhost:11434"),
+            _sa=_USER_ID,
+            request=request,
+        )
+
+    assert result["models"] == ["llama3.2"], (
+        f"Expected ['llama3.2'], got {result['models']!r}"
+    )
+
+    # Verify no auth headers were sent (Ollama mode: none)
+    headers = mock_client.get.call_args.kwargs.get("headers", {})
+    assert "Authorization" not in headers, "Ollama must NOT send Authorization header"
+    assert "x-api-key" not in headers, "Ollama must NOT send x-api-key header"
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/curator/models — Anthropic: x-api-key + anthropic-version, NOT Bearer
+# ---------------------------------------------------------------------------
+
+
+async def test_list_models_anthropic_uses_x_api_key_header():
+    """POST /v1/curator/models with Anthropic sends x-api-key + anthropic-version.
+
+    Anthropic uses auth.mode=x-api-key with extra_headers.
+    Must NOT use Authorization: Bearer.
+    """
+    from unittest.mock import patch
+
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.is_success = True
+    mock_response.json.return_value = {"data": [{"id": "claude-3-5-sonnet-20241022"}]}
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
+    mock_client.get.return_value = mock_response
+
+    pool = AsyncMock()
+    request = _make_request(pool)
+
+    with (
+        patch("routes.curation.provider_schema", return_value=_ANTHROPIC_SCHEMA),
+        patch("httpx.AsyncClient", return_value=mock_client),
+    ):
+        from routes.curation import ListModelsIn, list_provider_models
+
+        result = await list_provider_models(
+            body=ListModelsIn(
+                provider="anthropic",
+                base_url="https://api.anthropic.com",
+                api_key="ant-test-key",
+            ),
+            _sa=_USER_ID,
+            request=request,
+        )
+
+    assert result["models"] == ["claude-3-5-sonnet-20241022"]
+
+    headers = mock_client.get.call_args.kwargs.get("headers", {})
+    assert headers.get("x-api-key") == "ant-test-key", (
+        f"Anthropic must send x-api-key header; got headers={headers!r}"
+    )
+    assert headers.get("anthropic-version") == "2023-06-01", (
+        f"Anthropic must send anthropic-version header; got headers={headers!r}"
+    )
+    assert "Authorization" not in headers, (
+        "Anthropic must NOT send Authorization: Bearer header"
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/curator/models — OpenAI: Authorization: Bearer {key}
+# ---------------------------------------------------------------------------
+
+
+async def test_list_models_openai_uses_bearer_auth():
+    """POST /v1/curator/models with OpenAI sends Authorization: Bearer {key}.
+
+    OpenAI uses auth.mode=bearer. Must NOT send x-api-key.
+    """
+    from unittest.mock import patch
+
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.is_success = True
+    mock_response.json.return_value = {"data": [{"id": "gpt-4"}]}
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
+    mock_client.get.return_value = mock_response
+
+    pool = AsyncMock()
+    request = _make_request(pool)
+
+    with (
+        patch("routes.curation.provider_schema", return_value=_OPENAI_SCHEMA),
+        patch("httpx.AsyncClient", return_value=mock_client),
+    ):
+        from routes.curation import ListModelsIn, list_provider_models
+
+        result = await list_provider_models(
+            body=ListModelsIn(
+                provider="openai",
+                base_url="https://api.openai.com",
+                api_key="sk-test-key",
+            ),
+            _sa=_USER_ID,
+            request=request,
+        )
+
+    assert result["models"] == ["gpt-4"]
+
+    headers = mock_client.get.call_args.kwargs.get("headers", {})
+    assert headers.get("Authorization") == "Bearer sk-test-key", (
+        f"OpenAI must send Authorization: Bearer; got headers={headers!r}"
+    )
+    assert "x-api-key" not in headers, "OpenAI must NOT send x-api-key header"
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/curator/models — provider 401, api_key must NOT appear in error body
+# ---------------------------------------------------------------------------
+
+
+async def test_list_models_provider_401_hides_api_key():
+    """POST /v1/curator/models raises HTTP error on provider 401 without leaking api_key.
+
+    The api_key passed in the body must never appear in the HTTPException detail,
+    regardless of the provider error response.
+    """
+    from unittest.mock import patch
+
+    mock_response = MagicMock()
+    mock_response.status_code = 401
+    mock_response.is_success = False
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.__aexit__.return_value = None
+    mock_client.get.return_value = mock_response
+
+    pool = AsyncMock()
+    request = _make_request(pool)
+
+    with (
+        patch("routes.curation.provider_schema", return_value=_OPENAI_SCHEMA),
+        patch("httpx.AsyncClient", return_value=mock_client),
+    ):
+        from routes.curation import ListModelsIn, list_provider_models
+
+        with pytest.raises(HTTPException) as exc_info:
+            await list_provider_models(
+                body=ListModelsIn(
+                    provider="openai",
+                    base_url="https://api.openai.com",
+                    api_key="super-secret-key",
+                ),
+                _sa=_USER_ID,
+                request=request,
+            )
+
+    assert exc_info.value.status_code >= 400
+    detail_str = str(exc_info.value.detail)
+    assert "super-secret-key" not in detail_str, (
+        f"api_key must NEVER appear in error detail; got: {detail_str!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/curator/models — requires superadmin (dep raises 403 for non-SA)
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/curator/models — incomplete catalog entry raises 502, not 500
+# ---------------------------------------------------------------------------
+
+
+async def test_list_models_missing_catalog_fields_raises_502():
+    """POST /v1/curator/models raises 502 when catalog entry lacks models_path/models_response.
+
+    Guard against a KeyError/500 from an incomplete catalog entry.
+    The error must be a controlled 502, not an unhandled traceback.
+    """
+    from unittest.mock import patch
+
+    incomplete_schema = {
+        "auth": {"mode": "none"},
+        # models_path and models_response intentionally absent
+    }
+    pool = AsyncMock()
+    request = _make_request(pool)
+
+    with patch("routes.curation.provider_schema", return_value=incomplete_schema):
+        from routes.curation import ListModelsIn, list_provider_models
+
+        with pytest.raises(HTTPException) as exc_info:
+            await list_provider_models(
+                body=ListModelsIn(provider="ollama", base_url="http://localhost:11434"),
+                _sa=_USER_ID,
+                request=request,
+            )
+
+    assert exc_info.value.status_code == 502
+    detail_str = str(exc_info.value.detail)
+    assert "models_path" in detail_str or "models_response" in detail_str, (
+        f"502 detail should mention missing field; got: {detail_str!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/curator/models — requires superadmin (dep raises 403 for non-SA)
+# ---------------------------------------------------------------------------
+
+
+async def test_list_models_requires_superadmin():
+    """POST /v1/curator/models is superadmin-only: dep raises 403 for non-SA users.
+
+    Follows the same dep-level pattern as test_settings_requires_superadmin.
+    """
+    pool = AsyncMock()
+    pool.fetchrow.return_value = {"role": "editor", "is_active": True}
+
+    request = MagicMock()
+    request.app.state.pool = pool
+    auth_provider = AsyncMock()
+    auth_provider.get_current_user = AsyncMock(return_value=_USER_ID)
+    request.app.state.auth_provider = auth_provider
+
+    from deps import require_superadmin
+
+    with pytest.raises(HTTPException) as exc_info:
+        await require_superadmin(request)
+
+    assert exc_info.value.status_code == 403
