@@ -38,13 +38,14 @@ class OllamaProvider:
     Un 200 con estructura inesperada lanza ValueError descriptivo.
     """
 
-    def __init__(self, base_url: str, model: str) -> None:
+    def __init__(self, base_url: str, model: str, params: dict | None = None) -> None:
         self._base_url = base_url.rstrip("/")
         self._model = model
+        self._params = dict(params) if params else {}
 
     async def complete(self, system: str, user: str) -> str:
         endpoint = f"{self._base_url}/api/chat"
-        body = {
+        body: dict = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system},
@@ -52,6 +53,9 @@ class OllamaProvider:
             ],
             "stream": False,
         }
+        # Los parámetros de inferencia de Ollama van bajo "options"
+        if self._params:
+            body["options"] = {**self._params}
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(
                 settings.CURATOR_LLM_READ_TIMEOUT,
@@ -79,7 +83,13 @@ class OpenAICompatProvider:
     Un 200 con estructura inesperada o content=None lanza ValueError descriptivo.
     """
 
-    def __init__(self, base_url: str, model: str, api_key: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        api_key: str,
+        params: dict | None = None,
+    ) -> None:
         # Normaliza: quita / final y el sufijo /v1 (si existe) para evitar
         # construir /v1/v1/chat/completions cuando se pasa el SDK-style URL.
         url = base_url.rstrip("/")
@@ -88,10 +98,11 @@ class OpenAICompatProvider:
         self._base_url = url
         self._model = model
         self._api_key = api_key
+        self._params = dict(params) if params else {}
 
     async def complete(self, system: str, user: str) -> str:
         endpoint = f"{self._base_url}/v1/chat/completions"
-        body = {
+        body: dict = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system},
@@ -99,6 +110,10 @@ class OpenAICompatProvider:
             ],
             "stream": False,
         }
+        # Params asumidos ya saneados por validate_params (T2); no deben incluir
+        # claves base como 'model', 'messages' o 'stream'.
+        if self._params:
+            body.update(self._params)
         headers = {"Authorization": f"Bearer {self._api_key}"}
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(
@@ -139,19 +154,27 @@ class AnthropicProvider:
         model: str,
         api_key: str,
         max_tokens: int = settings.CURATOR_LLM_MAX_TOKENS,
+        params: dict | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._api_key = api_key
         self._max_tokens = max_tokens
+        self._params = dict(params) if params else {}
 
     async def complete(self, system: str, user: str) -> str:
         endpoint = f"{self._base_url}/v1/messages"
-        body = {
+        # max_tokens de params tiene precedencia; el resto de params va al nivel superior.
+        # Params asumidos ya saneados por validate_params (T2); no deben incluir
+        # claves base como 'model', 'messages' o 'system'.
+        effective_max_tokens = self._params.get("max_tokens", self._max_tokens)
+        extra_params = {k: v for k, v in self._params.items() if k != "max_tokens"}
+        body: dict = {
             "model": self._model,
-            "max_tokens": self._max_tokens,
+            "max_tokens": effective_max_tokens,
             "messages": [{"role": "user", "content": user}],
             "system": system,
+            **extra_params,
         }
         headers = {
             "x-api-key": self._api_key,
@@ -196,6 +219,7 @@ def build_curator_llm(cfg: dict) -> "CuratorLLM | None":
         model     : nombre del modelo (str no vacío, obligatorio)
         api_key   : clave de API (obligatorio para openai y anthropic)
         max_tokens: tokens de salida (int > 0, opcional; default CURATOR_LLM_MAX_TOKENS)
+        params    : parámetros de inferencia (dict, opcional; default {})
 
     Devuelve None si cfg no es dict, el proveedor es desconocido, o falta
     configuración esencial. Nunca lanza excepción.
@@ -238,8 +262,12 @@ def build_curator_llm(cfg: dict) -> "CuratorLLM | None":
         else settings.CURATOR_LLM_MAX_TOKENS
     )
 
+    # params: solo dict; cualquier otro tipo se descarta silenciosamente
+    raw_params = cfg.get("params")
+    params = raw_params if isinstance(raw_params, dict) else {}
+
     if provider == "ollama":
-        return OllamaProvider(base_url, model)
+        return OllamaProvider(base_url, model, params=params)
 
     if provider == "openai":
         if not api_key:
@@ -247,7 +275,7 @@ def build_curator_llm(cfg: dict) -> "CuratorLLM | None":
                 "build_curator_llm: api_key obligatoria para proveedor openai"
             )
             return None
-        return OpenAICompatProvider(base_url, model, api_key)
+        return OpenAICompatProvider(base_url, model, api_key, params=params)
 
     if provider == "anthropic":
         if not api_key:
@@ -255,7 +283,7 @@ def build_curator_llm(cfg: dict) -> "CuratorLLM | None":
                 "build_curator_llm: api_key obligatoria para proveedor anthropic"
             )
             return None
-        return AnthropicProvider(base_url, model, api_key, max_tokens)
+        return AnthropicProvider(base_url, model, api_key, max_tokens, params=params)
 
     logger.warning("build_curator_llm: proveedor desconocido %r", provider)
     return None
