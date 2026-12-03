@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from deps import get_user_id, is_superadmin, require_superadmin
+from services.curator_catalog import load_catalog, validate_params
 from services.curation_store import CurationStore
 
 router = APIRouter(tags=["curation"])
@@ -64,6 +65,15 @@ class ProposalOut(BaseModel):
     decided_by: str | None
 
 
+class ProvidersCatalogOut(BaseModel):
+    """Response model for GET /v1/curator/providers.
+
+    The 'providers' dict mirrors the structure of providers.yaml (minus secrets).
+    """
+
+    providers: dict
+
+
 class CuratorSettingsOut(BaseModel):
     enabled: bool
     interval_minutes: int
@@ -71,6 +81,7 @@ class CuratorSettingsOut(BaseModel):
     model: str | None
     base_url: str | None
     # api_key intentionally excluded — never sent to the client
+    params: dict = Field(default_factory=dict, description="Provider tuning parameters")
     updated_at: datetime | None
     updated_by: str | None
 
@@ -86,6 +97,10 @@ class CuratorSettingsIn(BaseModel):
     model: str | None = Field(None, description="LLM model name")
     base_url: str | None = Field(None, description="Provider base URL")
     api_key: str | None = Field(None, description="API key for the LLM provider")
+    params: dict | None = Field(
+        None,
+        description="Provider-specific tuning parameters (temperature, max_tokens, etc.)",
+    )
 
 
 # ── Serialisation helpers ────────────────────────────────────────────────────
@@ -279,6 +294,18 @@ async def curate_backlog(
 # ── Curator settings endpoints (superadmin only) ─────────────────────────────
 
 
+@router.get("/v1/curator/providers", response_model=ProvidersCatalogOut)
+async def get_providers(
+    _sa: Annotated[str, Depends(require_superadmin)],
+):
+    """Return the provider catalog so the UI can render provider-specific fields.
+
+    The catalog is loaded from providers.yaml (config/) and cached in process.
+    It never includes secrets (api keys live only in curator_settings).
+    """
+    return load_catalog()
+
+
 @router.get("/v1/curator/settings", response_model=CuratorSettingsOut)
 async def get_curator_settings(
     _sa: Annotated[str, Depends(require_superadmin)],
@@ -302,13 +329,43 @@ async def update_curator_settings(
     _sa: Annotated[str, Depends(require_superadmin)],
     request: Request,
 ):
-    """Update curator settings (superadmin only). Returns the updated settings without api_key."""
+    """Update curator settings (superadmin only). Returns the updated settings without api_key.
+
+    Params validation:
+    - provider_efectivo = body.provider or stored provider
+    - params_efectivos  = body.params  or stored params
+    - validate_params() is ALWAYS called, even when only provider changes (not params).
+      This prevents stale params from persisting when switching providers
+      (e.g. openai temperature=1.5 → anthropic where max is 1.0 → clamped to 1.0).
+    """
     pool = request.app.state.pool
     store = CurationStore(pool)
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    if updates:
-        updates["updated_by"] = _sa
-        await store.update_settings(**updates)
+
+    # Fetch current row to resolve effective provider and params
+    current = await store.get_settings()
+    current_provider = current["provider"] if current else None
+    current_params: dict = current.get("params", {}) if current else {}
+
+    provider_efectivo: str = body.provider or current_provider or ""
+    params_efectivos: dict = body.params if body.params is not None else current_params
+
+    # Build updates from body fields (params is handled separately via validate_params).
+    # api_key="" is treated as "no change" — an HTML form serializes the empty field
+    # but we must not overwrite a stored key with an empty string, as that would cause
+    # a silent 401 when the curator calls the provider.
+    updates = {
+        k: v
+        for k, v in body.model_dump().items()
+        if v is not None and k != "params" and not (k == "api_key" and v == "")
+    }
+
+    # Always validate and coerce params against the effective provider.
+    # validate_params drops unknown keys and clamps values to [min, max].
+    updates["params"] = validate_params(provider_efectivo, params_efectivos)
+
+    updates["updated_by"] = _sa
+    await store.update_settings(**updates)
+
     row = await store.get_settings()
     if row is None:
         raise HTTPException(

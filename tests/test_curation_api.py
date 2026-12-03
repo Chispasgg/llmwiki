@@ -464,3 +464,288 @@ def test_settings_provider_valid_values_accepted():
     # None is also valid (optional field)
     m = CuratorSettingsIn(provider=None)
     assert m.provider is None
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/curator/providers — requires superadmin
+# ---------------------------------------------------------------------------
+
+
+async def test_get_providers_requires_superadmin():
+    """GET /v1/curator/providers raises 403 for non-superadmin users.
+
+    The endpoint uses the same require_superadmin dep as settings endpoints.
+    Tested at dep level (consistent with test_settings_requires_superadmin).
+    """
+    pool = AsyncMock()
+    # fetchrow for role check → "editor" role (not superadmin)
+    pool.fetchrow.return_value = {"role": "editor", "is_active": True}
+
+    request = MagicMock()
+    request.app.state.pool = pool
+    auth_provider = AsyncMock()
+    auth_provider.get_current_user = AsyncMock(return_value=_USER_ID)
+    request.app.state.auth_provider = auth_provider
+
+    from deps import require_superadmin
+
+    with pytest.raises(HTTPException) as exc_info:
+        await require_superadmin(request)
+
+    assert exc_info.value.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/curator/providers — returns catalog
+# ---------------------------------------------------------------------------
+
+
+async def test_get_providers_returns_catalog():
+    """GET /v1/curator/providers returns the provider catalog with all providers.
+
+    load_catalog is patched so the test does not depend on CWD or the YAML file.
+    The route must pass the catalog dict straight through to the caller.
+    """
+    from unittest.mock import patch
+
+    fake_catalog = {
+        "providers": {
+            "ollama": {"label": "Ollama (local)", "needs_api_key": False},
+            "openai": {"label": "OpenAI", "needs_api_key": True},
+            "anthropic": {"label": "Anthropic", "needs_api_key": True},
+        }
+    }
+
+    with patch("routes.curation.load_catalog", return_value=fake_catalog):
+        from routes.curation import get_providers
+
+        result = await get_providers(_sa=_USER_ID)
+
+    assert "providers" in result, "Response must have a 'providers' key"
+    assert "ollama" in result["providers"], "Catalog must include 'ollama' provider"
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/curator/settings — includes params field
+# ---------------------------------------------------------------------------
+
+
+async def test_get_settings_includes_params():
+    """GET /v1/curator/settings includes the params field when it has values.
+
+    CuratorSettingsOut must expose params (new field); api_key must remain hidden.
+    """
+    pool = AsyncMock()
+    pool.fetchrow.return_value = {
+        "enabled": True,
+        "interval_minutes": 120,
+        "provider": "openai",
+        "model": "gpt-4",
+        "base_url": "https://api.openai.com",
+        "api_key": "must-not-appear",
+        "updated_at": _TS,
+        "updated_by": None,
+        "params": {"temperature": 0.3},
+    }
+    request = _make_request(pool)
+
+    from routes.curation import get_curator_settings
+
+    result = await get_curator_settings(_sa=_USER_ID, request=request)
+
+    assert "params" in result, "Response must include 'params' field"
+    assert result["params"] == {"temperature": 0.3}
+    assert "api_key" not in result, "api_key must never be exposed"
+
+
+# ---------------------------------------------------------------------------
+# PUT /v1/curator/settings — params persisted and returned
+# ---------------------------------------------------------------------------
+
+
+async def test_put_settings_persists_params():
+    """PUT /v1/curator/settings stores params and GET reflects them in the response.
+
+    validate_params is patched to isolate the route logic from the YAML file.
+    The test verifies that (a) validate_params is called, and (b) its result
+    is forwarded to update_settings and appears in the response.
+    """
+    from unittest.mock import patch
+
+    expected_params = {"temperature": 0.3}
+    settings_row = {
+        "enabled": True,
+        "interval_minutes": 120,
+        "provider": "openai",
+        "model": "gpt-4",
+        "base_url": "https://api.openai.com",
+        "api_key": None,
+        "updated_at": _TS,
+        "updated_by": _USER_ID,
+        "params": expected_params,
+    }
+
+    with (
+        patch("routes.curation.CurationStore") as MockStore,
+        patch(
+            "routes.curation.validate_params", return_value=expected_params
+        ) as mock_vp,
+    ):
+        mock_store = AsyncMock()
+        MockStore.return_value = mock_store
+        # First call: get current settings (before update — for provider/params resolution)
+        # Second call: get settings for response (after update)
+        mock_store.get_settings = AsyncMock(side_effect=[settings_row, settings_row])
+        mock_store.update_settings = AsyncMock()
+
+        pool = AsyncMock()
+        request = _make_request(pool)
+
+        from routes.curation import update_curator_settings, CuratorSettingsIn
+
+        body = CuratorSettingsIn(provider="openai", params={"temperature": 0.3})
+        result = await update_curator_settings(body=body, _sa=_USER_ID, request=request)
+
+    # validate_params must be called with the effective provider and params from body
+    mock_vp.assert_called_once_with("openai", {"temperature": 0.3})
+
+    # update_settings must receive the validated params
+    update_kwargs = mock_store.update_settings.call_args.kwargs
+    assert update_kwargs.get("params") == expected_params, (
+        f"update_settings must receive validated params, got {update_kwargs!r}"
+    )
+    assert "params" in result, "Response must include 'params' field"
+    assert result["params"] == expected_params
+
+
+# ---------------------------------------------------------------------------
+# PUT /v1/curator/settings — provider switch re-validates stale params (clamp)
+# ---------------------------------------------------------------------------
+
+
+async def test_provider_switch_revalidates_stale_params():
+    """PUT that changes provider re-validates stored params from the previous provider.
+
+    openai temperature=1.5 is within openai range [0.0, 2.0].
+    Switching to anthropic (max 1.0) without resending params must clamp to 1.0.
+    This guards against stale params causing silent bad behaviour at runtime.
+
+    validate_params is patched so the test does not depend on the YAML file.
+    What we verify here is the route logic: it must call validate_params with the
+    *effective* provider (anthropic) and the *stored* params (temperature=1.5),
+    then forward the result — not the original stale value — to update_settings.
+    """
+    from unittest.mock import patch
+
+    # Stored after first PUT: openai with temperature=1.5 (valid for openai)
+    current_settings = {
+        "enabled": True,
+        "interval_minutes": 120,
+        "provider": "openai",
+        "model": "gpt-4",
+        "base_url": "https://api.openai.com",
+        "api_key": None,
+        "updated_at": _TS,
+        "updated_by": None,
+        "params": {"temperature": 1.5},
+    }
+    # validate_params("anthropic", {"temperature": 1.5}) returns clamped value
+    clamped_params = {"temperature": 1.0}
+    after_settings = {
+        **current_settings,
+        "provider": "anthropic",
+        "params": clamped_params,
+    }
+
+    with (
+        patch("routes.curation.CurationStore") as MockStore,
+        patch(
+            "routes.curation.validate_params", return_value=clamped_params
+        ) as mock_vp,
+    ):
+        mock_store = AsyncMock()
+        MockStore.return_value = mock_store
+        # First get_settings: current row (to resolve provider/params)
+        # Second get_settings: row after update (for response)
+        mock_store.get_settings = AsyncMock(
+            side_effect=[current_settings, after_settings]
+        )
+        mock_store.update_settings = AsyncMock()
+
+        pool = AsyncMock()
+        request = _make_request(pool)
+
+        from routes.curation import update_curator_settings, CuratorSettingsIn
+
+        # Switch to anthropic without sending params
+        body = CuratorSettingsIn(provider="anthropic")
+        await update_curator_settings(body=body, _sa=_USER_ID, request=request)
+
+    # validate_params must be called with the NEW provider and the STORED (stale) params
+    mock_vp.assert_called_once_with("anthropic", {"temperature": 1.5})
+
+    # update_settings must receive the clamped params, not the stale originals
+    call_kwargs = mock_store.update_settings.call_args.kwargs
+    assert call_kwargs.get("provider") == "anthropic"
+    assert call_kwargs.get("params") == clamped_params, (
+        f"update_settings must receive clamped params {clamped_params!r}, "
+        f"got {call_kwargs.get('params')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# PUT /v1/curator/settings — api_key="" must NOT overwrite the stored key
+# ---------------------------------------------------------------------------
+
+
+async def test_put_settings_empty_api_key_not_forwarded():
+    """PUT with api_key="" must NOT include api_key in update_settings kwargs.
+
+    An HTML form serializes an empty text field as "", which is not None.
+    The old filter (v is not None) would let api_key="" through, overwriting
+    the stored key with an empty string and causing a silent 401 on the next
+    curator run. The fix treats "" on api_key as "no change".
+
+    Two variants:
+      (a) api_key absent from body (None)  → not forwarded
+      (b) api_key="" (blank form field)    → not forwarded
+    """
+    from unittest.mock import patch
+
+    settings_row = {
+        "enabled": True,
+        "interval_minutes": 120,
+        "provider": "openai",
+        "model": "gpt-4",
+        "base_url": "https://api.openai.com",
+        "api_key": "stored-secret",
+        "updated_at": _TS,
+        "updated_by": None,
+        "params": {},
+    }
+
+    for api_key_value, label in [(None, "absent"), ("", "blank string")]:
+        with (
+            patch("routes.curation.CurationStore") as MockStore,
+            patch("routes.curation.validate_params", return_value={}),
+        ):
+            mock_store = AsyncMock()
+            MockStore.return_value = mock_store
+            mock_store.get_settings = AsyncMock(
+                side_effect=[settings_row, settings_row]
+            )
+            mock_store.update_settings = AsyncMock()
+
+            pool = AsyncMock()
+            request = _make_request(pool)
+
+            from routes.curation import update_curator_settings, CuratorSettingsIn
+
+            body = CuratorSettingsIn(provider="openai", api_key=api_key_value)
+            await update_curator_settings(body=body, _sa=_USER_ID, request=request)
+
+        call_kwargs = mock_store.update_settings.call_args.kwargs
+        assert "api_key" not in call_kwargs, (
+            f"api_key ({label!r}) must NOT be forwarded to update_settings; "
+            f"got kwargs={call_kwargs!r}"
+        )
