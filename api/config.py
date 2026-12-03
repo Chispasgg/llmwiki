@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     LATEX_TEMPLATE_PATH: str = "config/wiki-export.tex"
     LATEX_TEMPLATES_DIR: str = "/app/config/tex_templates"
 
+    CURATOR_PROVIDERS_FILE: str = "config/curator/providers.yaml"
+
     # Proveedor de generación de chat (vacío = chat deshabilitado).
     # Valores esperados: "" | "ollama" | "openai"
     CHAT_PROVIDER: str = ""
