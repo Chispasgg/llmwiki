@@ -46,6 +46,11 @@ services:
     env_file: ${WIKI_BASE_PATH:-/home/ubuntu/wiki}/config/env/mcp.env
     volumes:
       - ${WIKI_BASE_PATH:-/home/ubuntu/wiki}/files:${WIKI_BASE_PATH:-/home/ubuntu/wiki}/files
+      # config/curator/ lives at the repo root (outside the mcp/ build context).
+      # CURATOR_PROMPT_DIR defaults to "config/curator" which resolves to /app/config/curator
+      # inside the container (WORKDIR=/app). Mount it read-only so compose_prompt finds
+      # prompt.base.md and optimizations.md without baking them into the image.
+      - ./config/curator:/app/config/curator:ro
     ports:
       - "1501:1501"
     depends_on:

@@ -20,6 +20,7 @@ import { CommentsPanel } from '@/components/kb/CommentsPanel'
 import { ChatPanel } from '@/components/kb/ChatPanel'
 import { CommentsHistoryView } from '@/components/kb/CommentsHistoryView'
 import { BuzonView } from '@/components/kb/buzon/BuzonView'
+import { CurationPanel } from '@/components/kb/CurationPanel'
 import type { BreadcrumbItem } from '@/components/wiki/WikiContent'
 import type { DocumentListItem, WikiNode } from '@/lib/types'
 import type { ViewMode } from '@/app/(dashboard)/wikis/[slug]/[[...path]]/page'
@@ -306,6 +307,14 @@ export function KBDetail({ kbId, kbSlug, kbName, viewMode, routeFilesPath }: Pro
   const graphViewActive = activeView === 'graph'
   const commentsViewActive = activeView === 'comments'
   const buzonViewActive = activeView === 'buzon'
+
+  // ─── Propuestas de curación ────────────────────────────────────
+  const [proposalsViewActive, setProposalsViewActive] = React.useState(false)
+  const [curationPendingCount, setCurationPendingCount] = React.useState(0)
+
+  const handleProposalsToggle = React.useCallback(() => {
+    setProposalsViewActive((v) => !v)
+  }, [])
 
   // ─── Wiki page selection (from ?p= search param) ─────────────
   const pParam = searchParams.get('p')
@@ -1071,8 +1080,8 @@ export function KBDetail({ kbId, kbSlug, kbName, viewMode, routeFilesPath }: Pro
   // ─── Loading state ───────────────────────────────────────────
   const showMainLoading =
     loading ||
-    (!filesViewActive && !graphViewActive && !commentsViewActive && !buzonViewActive && hasNavigableWiki && !wikiActivePath) ||
-    (!filesViewActive && !graphViewActive && !commentsViewActive && !buzonViewActive && !!wikiActivePath && pageLoadedPath !== wikiActivePath)
+    (!filesViewActive && !graphViewActive && !commentsViewActive && !buzonViewActive && !proposalsViewActive && hasNavigableWiki && !wikiActivePath) ||
+    (!filesViewActive && !graphViewActive && !commentsViewActive && !buzonViewActive && !proposalsViewActive && !!wikiActivePath && pageLoadedPath !== wikiActivePath)
 
   // ─── Render ──────────────────────────────────────────────────
   return (
@@ -1153,6 +1162,9 @@ export function KBDetail({ kbId, kbSlug, kbName, viewMode, routeFilesPath }: Pro
             onCreatePage={canEditWiki ? () => setCreatePageDialogOpen(true) : undefined}
               buzonViewActive={buzonViewActive}
               onBuzonToggle={handleBuzonToggle}
+              proposalsViewActive={proposalsViewActive}
+              onProposalsToggle={handleProposalsToggle}
+              curationPendingCount={curationPendingCount}
           />
         </div>
 
@@ -1180,7 +1192,21 @@ export function KBDetail({ kbId, kbSlug, kbName, viewMode, routeFilesPath }: Pro
 
           <div className="flex-1 overflow-hidden">
           <AnimatePresence mode="wait">
-            {showMainLoading ? (
+            {proposalsViewActive ? (
+              <motion.div
+                key="proposals"
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.15, ease: [0.25, 0.1, 0.25, 1] }}
+                className="h-full"
+              >
+                <CurationPanel
+                  kbId={kbId}
+                  onCountChange={setCurationPendingCount}
+                />
+              </motion.div>
+            ) : showMainLoading ? (
               <motion.div
                 key="loading"
                 initial={{ opacity: 0 }}
@@ -1298,6 +1324,17 @@ export function KBDetail({ kbId, kbSlug, kbName, viewMode, routeFilesPath }: Pro
                     ) : null
                   )}
                   <div className="ml-auto flex items-center gap-2">
+                    {/* Badge de propuestas pendientes — solo hosted */}
+                    {process.env.NEXT_PUBLIC_MODE !== 'local' && curationPendingCount > 0 && wikiMode === 'read' && (
+                      <button
+                        onClick={handleProposalsToggle}
+                        className="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 hover:opacity-80 transition-opacity cursor-pointer"
+                        title="Ver propuestas de curación pendientes"
+                      >
+                        <span className="font-bold leading-none">✦</span>
+                        {curationPendingCount} propuesta{curationPendingCount !== 1 ? 's' : ''} pendiente{curationPendingCount !== 1 ? 's' : ''}
+                      </button>
+                    )}
                     {canEditWiki && (
                       wikiMode === 'edit' ? (
                         <>

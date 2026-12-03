@@ -4,7 +4,7 @@ import mimetypes
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from deps import get_user_id, _is_superadmin
+from deps import get_user_id, is_superadmin
 
 router = APIRouter(tags=["files"])
 
@@ -23,7 +23,7 @@ async def serve_file(key: str, request: Request):
     # Verify the user has access to the KB that owns this document
     pool = request.app.state.pool
 
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
 
     if is_sa:
         row = await pool.fetchrow(

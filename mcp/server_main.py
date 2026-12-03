@@ -26,6 +26,10 @@ from linter.reconcile import reconcile_comments
 from linter.runner import run_lint
 from tools import register
 from vaultfs import PostgresVaultFS
+from curator.llm import build_curator_llm
+from curator.loops import run_apply_pass, run_curation_pass
+from curator.settings import resolve_curator_config
+from curator.store import CuratorProposalStore
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +106,84 @@ async def _lint_loop() -> None:
         await asyncio.sleep(settings.LINT_INTERVAL_MINUTES * 60)
 
 
+async def _run_curator_iteration(pool, settings) -> int:
+    """Una pasada del curador: generación + aplicación de propuestas.
+
+    Extrae la lógica de una sola iteración del bucle del curador para que sea
+    testeable sin mock de asyncio.sleep ni del while infinito.
+
+    Args:
+        pool:     asyncpg pool.
+        settings: Settings object (mcp/config.py).
+
+    Returns:
+        Intervalo en segundos para dormir antes de la siguiente iteración.
+        Si la configuración es inválida (ValueError), devuelve el fallback del env.
+    """
+    fallback = max(settings.CURATOR_INTERVAL_MINUTES, 1) * 60
+
+    try:
+        cfg = await resolve_curator_config(pool, settings)
+    except ValueError as exc:
+        logger.warning(
+            "curator: configuración inválida (%s), curador deshabilitado", exc
+        )
+        return fallback
+
+    interval = cfg["interval_minutes"] * 60
+
+    if not cfg["enabled"]:
+        return interval
+
+    llm = build_curator_llm(cfg)
+    if llm is None:
+        logger.warning(
+            "curator: LLM no disponible (configuración incompleta), omitiendo pase"
+        )
+        return interval
+
+    store = CuratorProposalStore(pool)
+    kbs = await pool.fetch("SELECT id::text, slug, user_id::text FROM knowledge_bases")
+    for kb in kbs:
+        try:
+            await run_curation_pass(
+                pool,
+                kb,
+                store=store,
+                llm=llm,
+                prompt_dir=settings.CURATOR_PROMPT_DIR,
+                settings=cfg,
+            )
+        except Exception:
+            logger.warning(
+                "curator: generation pass failed for kb=%s", kb["slug"], exc_info=True
+            )
+
+    try:
+        await run_apply_pass(
+            pool,
+            store=store,
+            fs_factory=lambda uid: PostgresVaultFS(uid),
+        )
+    except Exception:
+        logger.warning("curator: apply pass failed", exc_info=True)
+
+    return interval
+
+
+async def _curator_loop() -> None:
+    """Bucle programado del curador: genera propuestas y aplica aprobadas."""
+    await asyncio.sleep(60)  # gracia inicial para no disparar al arrancar
+    while True:
+        interval = max(settings.CURATOR_INTERVAL_MINUTES, 1) * 60
+        try:
+            pool = await get_pool()
+            interval = await _run_curator_iteration(pool, settings)
+        except Exception:
+            logger.warning("curator cycle failed", exc_info=True)
+        await asyncio.sleep(interval)
+
+
 async def health(request):
     return PlainTextResponse("OK")
 
@@ -125,6 +207,10 @@ async def _combined_lifespan(scope):
     if settings.LINT_INTERVAL_MINUTES > 0:
         lint_task = asyncio.create_task(_lint_loop())
 
+    curator_task = None
+    if settings.CURATOR_INTERVAL_MINUTES > 0:
+        curator_task = asyncio.create_task(_curator_loop())
+
     try:
         async with _sdk_lifespan(scope):
             yield
@@ -133,6 +219,12 @@ async def _combined_lifespan(scope):
             lint_task.cancel()
             try:
                 await lint_task
+            except asyncio.CancelledError:
+                pass
+        if curator_task is not None:
+            curator_task.cancel()
+            try:
+                await curator_task
             except asyncio.CancelledError:
                 pass
         await _pool.close()

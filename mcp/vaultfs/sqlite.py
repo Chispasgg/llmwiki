@@ -543,3 +543,11 @@ class SqliteVaultFS(VaultFS):
             "kb_id": None,
             "path": current.get("path"),
         }
+
+    async def apply_curation(self, proposal_id: str) -> dict:
+        # The curation workflow is hosted-only (Postgres + multi-user).
+        # Local mode (SQLite, single-user) does not suffer from multi-agent drift
+        # and is in the process of being deprecated.
+        raise NotImplementedError(
+            "apply_curation is hosted-only; not supported in local mode"
+        )

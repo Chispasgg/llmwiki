@@ -154,3 +154,48 @@ export interface Workspace {
   created_at: string;
   updated_at: string;
 }
+
+// ── Curación ─────────────────────────────────────────────────────────────────
+
+export interface CurationHunk {
+  old_text: string;
+  new_text: string;
+  category: string;
+}
+
+/** Resumen de propuesta para el listado (GET /v1/kb/{kb_id}/proposals). */
+export interface CurationProposalSummary {
+  id: string;
+  document_id: string;
+  status: string;
+  category: string | null;
+  rationale: string | null;
+  created_at: string;
+}
+
+/** Detalle completo de una propuesta (GET /v1/proposals/{id}). */
+export interface CurationProposal extends CurationProposalSummary {
+  kb_id: string;
+  proposed_content: string | null;
+  hunks: CurationHunk[];
+  base_version: number | null;
+  provider: string | null;
+  model: string | null;
+  prompt_version: string | null;
+  decided_at: string | null;
+  decided_by: string | null;
+}
+
+/**
+ * Ajustes del curador (GET /v1/curator/settings).
+ * api_key nunca se devuelve en el GET — solo se escribe en el PUT.
+ */
+export interface CuratorSettings {
+  enabled: boolean;
+  interval_minutes: number;
+  provider: string | null;
+  model: string | null;
+  base_url: string | null;
+  updated_at: string | null;
+  updated_by: string | null;
+}

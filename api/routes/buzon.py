@@ -19,7 +19,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from deps import _is_superadmin, get_user_id
+from deps import is_superadmin, get_user_id
 import services.buzon.read as read
 from services.buzon.create import create_my_inbox
 from services.buzon.send import SendBody, send_message
@@ -115,7 +115,7 @@ async def list_inboxes_endpoint(
     request: Request,
 ):
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _assert_kb_access(pool, kb_id, user_id, is_sa)
     session_email = await _fetch_user_email(pool, user_id)
     return await read.list_inboxes(pool, str(kb_id), session_email)
@@ -139,7 +139,7 @@ async def send_message_endpoint(
     request: Request,
 ):
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _assert_kb_access(pool, kb_id, user_id, is_sa)
     sender_email = await _fetch_user_email(pool, user_id)
     return await send_message(
@@ -174,7 +174,7 @@ async def update_status_endpoint(
     request: Request,
 ):
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _assert_kb_access(pool, kb_id, user_id, is_sa)
     session_email = await _fetch_user_email(pool, user_id)
     return await update_line_status(
@@ -206,7 +206,7 @@ async def get_inbox_messages_endpoint(
     request: Request,
 ):
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _assert_kb_access(pool, kb_id, user_id, is_sa)
     return await read.get_inbox_messages(pool, str(kb_id), str(doc_id))
 
@@ -227,7 +227,7 @@ async def list_sent_endpoint(
     request: Request,
 ):
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _assert_kb_access(pool, kb_id, user_id, is_sa)
     session_email = await _fetch_user_email(pool, user_id)
     return await list_sent_messages(pool, str(kb_id), session_email)
@@ -253,7 +253,7 @@ async def create_mine_endpoint(
     request: Request,
 ):
     pool = request.app.state.pool
-    is_sa = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
     await _assert_kb_access(pool, kb_id, user_id, is_sa)
     profile = await _fetch_user_profile(pool, user_id)
     return await create_my_inbox(

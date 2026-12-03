@@ -10,7 +10,6 @@ from db import (
     scoped_query,
     scoped_queryrow,
     scoped_execute,
-    service_queryrow,
     service_execute,
     get_pool,
 )
@@ -504,6 +503,166 @@ class PostgresVaultFS(VaultFS):
             "kb_id": kb_id,
             "path": current["path"],
         }
+
+    async def apply_curation(self, proposal_id: str) -> dict:
+        """Atomic applicator for an approved curation proposal.
+
+        One transaction covers: proposal lock, document lock, KB authorization,
+        CAS version check, history snapshot, document update, proposal status update.
+
+        Lock order -- document FIRST, proposal SECOND -- matches the ON DELETE CASCADE
+        direction (deleting a document cascades to its proposals). Inverse order risks
+        deadlock with concurrent physical deletes.
+
+        Flow:
+          Pre-read (no lock): fetch document_id + status from curation_proposals for a
+            fast early exit on not_found / not_approved without opening a heavyweight
+            transaction.
+          Transaction: lock documents FOR UPDATE; lock curation_proposals FOR UPDATE and
+            re-check status under lock (catches status changes since the pre-read); KB
+            auth; CAS on version; INSERT document_history (wiki pages with real changes
+            only); UPDATE documents; UPDATE curation_proposals=applied.
+
+        Post-commit derived data (chunks, document_references, staleness propagation)
+        are updated outside the lock and are best-effort: failures are logged and do not
+        revert the application (the document is already updated and versioned atomically).
+        ``update_references`` is imported lazily to avoid a circular import at module
+        load time (postgres -> tools.references -> vaultfs -> postgres).
+        """
+        pool = await get_pool()
+
+        # Pre-read without lock: fast exit for obviously invalid requests.
+        # Only document_id and status are needed here; the full proposal is re-fetched
+        # under lock inside the transaction.
+        pre_check = await pool.fetchrow(
+            "SELECT document_id, status FROM curation_proposals WHERE id = $1",
+            proposal_id,
+        )
+        if pre_check is None:
+            return {"ok": False, "reason": "not_found"}
+        if pre_check["status"] != "approved":
+            return {"ok": False, "reason": "not_approved"}
+
+        doc_id = str(pre_check["document_id"])
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                # 1. Lock the DOCUMENT first (matches ON DELETE CASCADE order).
+                doc = await conn.fetchrow(
+                    "SELECT content, version, knowledge_base_id, path, archived "
+                    "FROM documents WHERE id = $1 FOR UPDATE",
+                    doc_id,
+                )
+                if doc is None:
+                    # FK should prevent this, but be defensive.
+                    # Mark stale so the proposal leaves the approved queue permanently;
+                    # without this it would be re-selected every apply pass.
+                    await conn.execute(
+                        "UPDATE curation_proposals SET status = 'stale' WHERE id = $1",
+                        proposal_id,
+                    )
+                    return {"ok": False, "reason": "not_found"}
+
+                # Guard: document may have been archived after the proposal was generated.
+                # Archiving does not bump version, so the CAS check below cannot detect it.
+                # Mark stale so the proposal exits the approved queue permanently.
+                if doc["archived"]:
+                    await conn.execute(
+                        "UPDATE curation_proposals SET status = 'stale' WHERE id = $1",
+                        proposal_id,
+                    )
+                    return {"ok": False, "reason": "archived"}
+
+                doc_path = doc["path"] or ""
+                is_wiki = doc_path.startswith("/wiki/")
+
+                # 2. Lock the PROPOSAL second, re-checking status under lock.
+                # Status may have changed (e.g. rejected) between the pre-read and now.
+                proposal = await conn.fetchrow(
+                    "SELECT id, kb_id, proposed_content, base_version, decided_by, status "
+                    "FROM curation_proposals WHERE id = $1 FOR UPDATE",
+                    proposal_id,
+                )
+                if proposal is None:
+                    return {"ok": False, "reason": "not_found"}
+                if proposal["status"] != "approved":
+                    return {"ok": False, "reason": "not_approved"}
+
+                kb_id = str(proposal["kb_id"])
+
+                # 3. KB authorization.
+                # Codex finding: kb_id FKs on curation_proposals and documents are
+                # independent paths -- the DB does not enforce their equality.
+                # Mark stale so the proposal exits the approved queue permanently.
+                if str(doc["knowledge_base_id"]) != kb_id:
+                    await conn.execute(
+                        "UPDATE curation_proposals SET status = 'stale' WHERE id = $1",
+                        proposal_id,
+                    )
+                    return {"ok": False, "reason": "kb_mismatch"}
+
+                # 4. CAS version check: detect page edits between generation and approval.
+                if doc["version"] != proposal["base_version"]:
+                    await conn.execute(
+                        "UPDATE curation_proposals SET status = 'stale' WHERE id = $1",
+                        proposal_id,
+                    )
+                    return {"ok": False, "reason": "stale"}
+
+                # 5. All checks passed -- apply atomically.
+                old_content = doc["content"] or ""
+                proposed_content = proposal["proposed_content"]
+                decided_by = (
+                    str(proposal["decided_by"])
+                    if proposal["decided_by"]
+                    else self.user_id
+                )
+
+                # Snapshot previous content only for wiki pages with a real change
+                # (same condition as update_document / apply_str_replace).
+                if is_wiki and old_content.strip() != proposed_content.strip():
+                    await conn.execute(
+                        "INSERT INTO document_history (document_id, user_id, content, version) "
+                        "VALUES ($1, $2, $3, $4)",
+                        doc_id,
+                        decided_by,
+                        old_content,
+                        doc["version"],
+                    )
+
+                await conn.execute(
+                    "UPDATE documents SET "
+                    "content = $1, version = version + 1, updated_at = now(), "
+                    "stale_since = NULL, last_edited_by = $2, last_edited_via = 'curator' "
+                    "WHERE id = $3",
+                    proposed_content,
+                    decided_by,
+                    doc_id,
+                )
+                await conn.execute(
+                    "UPDATE curation_proposals SET status = 'applied' WHERE id = $1",
+                    proposal_id,
+                )
+
+        # Outside the lock: best-effort derived data (failures are logged, do not revert).
+        if proposed_content.strip():
+            try:
+                await self._store_chunks(doc_id, kb_id, proposed_content)
+            except Exception:
+                logger.warning("_store_chunks failed (apply_curation)", exc_info=True)
+
+        if is_wiki:
+            try:
+                # Lazy import breaks the circular dependency:
+                # postgres -> tools.references -> vaultfs -> postgres (already in sys.modules)
+                from tools.references import update_references
+
+                await update_references(self, kb_id, doc_id, proposed_content, doc_path)
+                await self.propagate_staleness(doc_id)
+            except Exception:
+                logger.warning("reference sync failed (apply_curation)", exc_info=True)
+
+        return {"ok": True, "status": "applied"}
 
     async def archive_documents(self, doc_ids: list[str]) -> int:
         import uuid as _uuid

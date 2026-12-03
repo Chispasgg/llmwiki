@@ -19,7 +19,7 @@ from fastapi import (
 from pydantic import BaseModel
 
 from config import settings
-from deps import _is_superadmin, get_export_service, get_kb_service, get_user_id
+from deps import is_superadmin, get_export_service, get_kb_service, get_user_id
 from services.base import KBService
 from services.export import ExportService, validate_latex_template
 from services.latex_templates import get_kb_template_name, resolve_template_dir
@@ -90,13 +90,13 @@ async def export_wiki_pdf(
     doc_rev: Annotated[str | None, Form()] = None,
 ) -> Response:
     pool = getattr(request.app.state, "pool", None)
-    is_superadmin = await _is_superadmin(pool, user_id)
+    is_sa = await is_superadmin(pool, user_id)
 
-    if tex_template is not None and not is_superadmin:
+    if tex_template is not None and not is_sa:
         raise HTTPException(
             status_code=403, detail="Solo el superadmin puede usar plantillas ad-hoc"
         )
-    if template_name is not None and not is_superadmin:
+    if template_name is not None and not is_sa:
         raise HTTPException(
             status_code=403, detail="Solo el superadmin puede seleccionar plantillas"
         )
