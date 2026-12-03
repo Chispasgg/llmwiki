@@ -333,3 +333,238 @@ async def test_factory_invalid_max_tokens_uses_config_default(monkeypatch):
     await provider.complete(system="sys", user="usr")
     body = mock_client.post.call_args.kwargs["json"]
     assert body["max_tokens"] == 4096  # default de CURATOR_LLM_MAX_TOKENS
+
+
+# ---------------------------------------------------------------------------
+# Tests de params por proveedor (Task 4)
+# ---------------------------------------------------------------------------
+
+
+async def test_ollama_params_placed_in_options(monkeypatch):
+    """OllamaProvider con params los coloca bajo 'options' en el body."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"message": {"role": "assistant", "content": "ok"}, "done": True},
+    )
+    provider = OllamaProvider(
+        base_url="http://localhost:11434",
+        model="llama3",
+        params={"num_ctx": 2048, "temperature": 0.7},
+    )
+
+    await provider.complete(system="sys", user="usr")
+
+    body = mock_client.post.call_args.kwargs["json"]
+    assert "options" in body
+    assert body["options"]["num_ctx"] == 2048
+    assert body["options"]["temperature"] == 0.7
+
+
+async def test_ollama_no_params_no_options_key(monkeypatch):
+    """OllamaProvider sin params no incluye 'options' en el body (sin regresión)."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"message": {"role": "assistant", "content": "ok"}, "done": True},
+    )
+    provider = OllamaProvider(base_url="http://localhost:11434", model="llama3")
+
+    await provider.complete(system="sys", user="usr")
+
+    body = mock_client.post.call_args.kwargs["json"]
+    assert "options" not in body
+
+
+async def test_openai_params_placed_at_top_level(monkeypatch):
+    """OpenAICompatProvider con params los coloca al nivel superior del body."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"choices": [{"message": {"content": "ok"}}]},
+    )
+    provider = OpenAICompatProvider(
+        base_url="http://api.example.com",
+        model="gpt-4o",
+        api_key="sk-test",
+        params={"temperature": 0.5, "top_p": 0.9},
+    )
+
+    await provider.complete(system="sys", user="usr")
+
+    body = mock_client.post.call_args.kwargs["json"]
+    assert body["temperature"] == 0.5
+    assert body["top_p"] == 0.9
+
+
+async def test_openai_no_params_body_has_only_base_keys(monkeypatch):
+    """OpenAICompatProvider sin params el body solo tiene model, messages, stream (sin regresión)."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"choices": [{"message": {"content": "ok"}}]},
+    )
+    provider = OpenAICompatProvider(
+        base_url="http://api.example.com",
+        model="gpt-4o",
+        api_key="sk-test",
+    )
+
+    await provider.complete(system="sys", user="usr")
+
+    body = mock_client.post.call_args.kwargs["json"]
+    assert set(body.keys()) == {"model", "messages", "stream"}
+
+
+async def test_anthropic_params_max_tokens_overrides_instance(monkeypatch):
+    """AnthropicProvider: max_tokens de params tiene precedencia sobre self._max_tokens."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"content": [{"type": "text", "text": "ok"}]},
+    )
+    provider = AnthropicProvider(
+        base_url="https://api.anthropic.com",
+        model="claude-3-5-sonnet-20241022",
+        api_key="ant-key",
+        max_tokens=4096,
+        params={"max_tokens": 512},
+    )
+
+    await provider.complete(system="sys", user="usr")
+
+    body = mock_client.post.call_args.kwargs["json"]
+    assert body["max_tokens"] == 512
+
+
+async def test_anthropic_params_non_max_tokens_at_top_level(monkeypatch):
+    """AnthropicProvider: params distintos de max_tokens se colocan al nivel superior."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"content": [{"type": "text", "text": "ok"}]},
+    )
+    provider = AnthropicProvider(
+        base_url="https://api.anthropic.com",
+        model="claude-3-5-sonnet-20241022",
+        api_key="ant-key",
+        params={"temperature": 0.8, "top_k": 10},
+    )
+
+    await provider.complete(system="sys", user="usr")
+
+    body = mock_client.post.call_args.kwargs["json"]
+    assert body["temperature"] == 0.8
+    assert body["top_k"] == 10
+
+
+async def test_anthropic_params_mixed_max_tokens_not_duplicated(monkeypatch):
+    """AnthropicProvider: max_tokens va en body.max_tokens; no queda también como clave extra."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"content": [{"type": "text", "text": "ok"}]},
+    )
+    provider = AnthropicProvider(
+        base_url="https://api.anthropic.com",
+        model="claude-3-5-sonnet-20241022",
+        api_key="ant-key",
+        params={"max_tokens": 1000, "temperature": 0.5},
+    )
+
+    await provider.complete(system="sys", user="usr")
+
+    body = mock_client.post.call_args.kwargs["json"]
+    assert body["max_tokens"] == 1000
+    assert body["temperature"] == 0.5
+    # max_tokens se gestionó vía body["max_tokens"], no queda como clave suelta extra
+    expected_keys = {"model", "max_tokens", "messages", "system", "temperature"}
+    assert set(body.keys()) == expected_keys
+
+
+async def test_anthropic_no_params_body_has_only_base_keys(monkeypatch):
+    """AnthropicProvider sin params el body solo tiene las claves base (sin regresión)."""
+    mock_client = _mock_http(
+        monkeypatch,
+        {"content": [{"type": "text", "text": "ok"}]},
+    )
+    provider = AnthropicProvider(
+        base_url="https://api.anthropic.com",
+        model="claude-3-5-sonnet-20241022",
+        api_key="ant-key",
+    )
+
+    await provider.complete(system="sys", user="usr")
+
+    body = mock_client.post.call_args.kwargs["json"]
+    assert set(body.keys()) == {"model", "max_tokens", "messages", "system"}
+
+
+# ---------------------------------------------------------------------------
+# Tests de fábrica: propagación de params (Task 4)
+# ---------------------------------------------------------------------------
+
+
+def test_factory_passes_params_to_ollama():
+    """build_curator_llm pasa params al constructor de OllamaProvider."""
+    provider = build_curator_llm(
+        {
+            "provider": "ollama",
+            "base_url": "http://localhost:11434",
+            "model": "llama3",
+            "params": {"num_ctx": 4096},
+        }
+    )
+    assert isinstance(provider, OllamaProvider)
+    assert provider._params == {"num_ctx": 4096}
+
+
+def test_factory_passes_params_to_openai():
+    """build_curator_llm pasa params al constructor de OpenAICompatProvider."""
+    provider = build_curator_llm(
+        {
+            "provider": "openai",
+            "base_url": "http://api.example.com",
+            "model": "gpt-4o",
+            "api_key": "sk-test",
+            "params": {"temperature": 0.3},
+        }
+    )
+    assert isinstance(provider, OpenAICompatProvider)
+    assert provider._params == {"temperature": 0.3}
+
+
+def test_factory_passes_params_to_anthropic():
+    """build_curator_llm pasa params al constructor de AnthropicProvider."""
+    provider = build_curator_llm(
+        {
+            "provider": "anthropic",
+            "base_url": "https://api.anthropic.com",
+            "model": "claude-3-5-sonnet-20241022",
+            "api_key": "ant-key",
+            "params": {"top_k": 5},
+        }
+    )
+    assert isinstance(provider, AnthropicProvider)
+    assert provider._params == {"top_k": 5}
+
+
+def test_factory_non_dict_params_becomes_empty_ollama():
+    """build_curator_llm con params no-dict pasa {} al constructor de OllamaProvider."""
+    provider = build_curator_llm(
+        {
+            "provider": "ollama",
+            "base_url": "http://localhost:11434",
+            "model": "llama3",
+            "params": "invalid",
+        }
+    )
+    assert isinstance(provider, OllamaProvider)
+    assert provider._params == {}
+
+
+def test_factory_absent_params_becomes_empty_openai():
+    """build_curator_llm sin clave params pasa {} al constructor de OpenAICompatProvider."""
+    provider = build_curator_llm(
+        {
+            "provider": "openai",
+            "base_url": "http://api.example.com",
+            "model": "gpt-4o",
+            "api_key": "sk-test",
+        }
+    )
+    assert isinstance(provider, OpenAICompatProvider)
+    assert provider._params == {}
