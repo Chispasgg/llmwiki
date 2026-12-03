@@ -54,6 +54,7 @@ async def test_resolve_prefers_db_then_env():
         "model": "claude-3-5-haiku-20241022",
         "base_url": "https://api.anthropic.com",
         "api_key": "sk-ant-secret",
+        "params": None,
     }
     settings = _FakeSettings()
     cfg = await resolve_curator_config(_make_pool(row_full), settings)
@@ -74,6 +75,7 @@ async def test_resolve_prefers_db_then_env():
         "model": "",
         "base_url": "",
         "api_key": "",
+        "params": None,
     }
     settings2 = _FakeSettings(
         CURATOR_PROVIDER="openai",
@@ -100,6 +102,7 @@ async def test_enabled_db_false_wins_over_env_true():
         "model": "llama3.2",
         "base_url": "http://localhost:11434",
         "api_key": "",
+        "params": None,
     }
     # env tiene enabled=True, pero BD tiene False → BD gana
     settings = _FakeSettings(CURATOR_ENABLED=True)
@@ -120,6 +123,7 @@ async def test_interval_nonpositive_falls_back():
         "model": "llama3.2",
         "base_url": "http://localhost:11434",
         "api_key": "",
+        "params": None,
     }
 
     # interval_minutes = 0 → debe usar 90 (env)
@@ -154,6 +158,59 @@ async def test_interval_env_nonpositive_raises():
         "model": "llama3.2",
         "base_url": "http://localhost:11434",
         "api_key": "",
+        "params": None,
     }
     with pytest.raises(ValueError, match="CURATOR_INTERVAL_MINUTES"):
         await resolve_curator_config(_make_pool(row), settings)
+
+
+async def test_params_decoded_from_db():
+    """params se decodifica de jsonb (str) y el default es {} si None o vacío."""
+    from curator.settings import resolve_curator_config
+
+    base = {
+        "enabled": True,
+        "interval_minutes": 60,
+        "provider": "anthropic",
+        "model": "claude-3-5-haiku-20241022",
+        "base_url": "https://api.anthropic.com",
+        "api_key": "sk-ant-secret",
+    }
+    settings = _FakeSettings()
+
+    # asyncpg devuelve jsonb como str → debe decodificar con json.loads
+    row_str = {**base, "params": '{"temperature": 0.7, "max_tokens": 1024}'}
+    cfg = await resolve_curator_config(_make_pool(row_str), settings)
+    assert cfg["params"] == {"temperature": 0.7, "max_tokens": 1024}
+
+    # params None → default {}
+    row_none = {**base, "params": None}
+    cfg_none = await resolve_curator_config(_make_pool(row_none), settings)
+    assert cfg_none["params"] == {}
+
+    # params cadena vacía → default {}
+    row_empty_str = {**base, "params": ""}
+    cfg_empty = await resolve_curator_config(_make_pool(row_empty_str), settings)
+    assert cfg_empty["params"] == {}
+
+    # asyncpg ya decodificó jsonb a dict (configuración codec) → pasa tal cual
+    row_dict = {**base, "params": {"temperature": 0.5}}
+    cfg_dict = await resolve_curator_config(_make_pool(row_dict), settings)
+    assert cfg_dict["params"] == {"temperature": 0.5}
+
+
+async def test_params_corrupted_json_falls_back_to_empty():
+    """JSON corrupto en BD no impide arrancar el curador; params cae a {}."""
+    from curator.settings import resolve_curator_config
+
+    row = {
+        "enabled": True,
+        "interval_minutes": 60,
+        "provider": "ollama",
+        "model": "llama3.2",
+        "base_url": "http://localhost:11434",
+        "api_key": "",
+        "params": '{"temperature": 0.7, "max_tok',  # JSON truncado/corrupto
+    }
+    cfg = await resolve_curator_config(_make_pool(row), _FakeSettings())
+    assert cfg["params"] == {}
