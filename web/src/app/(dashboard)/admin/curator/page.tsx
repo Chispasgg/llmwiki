@@ -7,14 +7,24 @@ import type {
   CuratorSettings,
   CuratorProvidersCatalog,
   CuratorProviderSpec,
+  CuratorStatus,
 } from '@/lib/types'
 
 const field =
   'w-full rounded-md border border-input bg-background px-3 py-2 text-sm'
 
+/** Formatea un string de fecha en 'es-ES'; devuelve '—' si la cadena no es una fecha válida. */
+function formatDate(v: string): string {
+  const d = new Date(v)
+  return !isNaN(d.getTime())
+    ? d.toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' })
+    : '—'
+}
+
 export default function AdminCuratorPage() {
   const [catalog, setCatalog] = useState<CuratorProvidersCatalog | null>(null)
   const [settings, setSettings] = useState<CuratorSettings | null>(null)
+  const [status, setStatus] = useState<CuratorStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [detectingModels, setDetectingModels] = useState(false)
@@ -32,9 +42,10 @@ export default function AdminCuratorPage() {
 
   useEffect(() => {
     const loadAll = async () => {
-      const [catalogResult, settingsResult] = await Promise.allSettled([
+      const [catalogResult, settingsResult, statusResult] = await Promise.allSettled([
         apiFetch<CuratorProvidersCatalog>('/v1/curator/providers'),
         apiFetch<CuratorSettings>('/v1/curator/settings'),
+        apiFetch<CuratorStatus>('/v1/curator/status'),
       ])
 
       if (catalogResult.status === 'fulfilled') {
@@ -64,6 +75,11 @@ export default function AdminCuratorPage() {
             err instanceof Error ? err.message : 'Error al cargar ajustes del curador',
           )
         }
+      }
+
+      // Si falla (p.ej. no es superadmin), el panel simplemente no se muestra
+      if (statusResult.status === 'fulfilled') {
+        setStatus(statusResult.value)
       }
 
       setLoading(false)
@@ -177,6 +193,29 @@ export default function AdminCuratorPage() {
   return (
     <div className="max-w-2xl space-y-6">
       <h1 className="text-xl font-bold">Curador de coherencia</h1>
+
+      {/* ── Métricas de operación (solo lectura) ───────────────────────── */}
+      {status && (
+        <section className="rounded-lg border p-4 space-y-4">
+          <h2 className="text-base font-semibold">Métricas de operación</h2>
+          <dl className="grid grid-cols-3 gap-4 text-sm">
+            <div>
+              <dt className="text-muted-foreground">Última ejecución</dt>
+              <dd className="font-medium mt-0.5">
+                {status.last_run_at ? formatDate(status.last_run_at) : 'Nunca'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Wikis revisadas</dt>
+              <dd className="font-medium mt-0.5">{status.reviewed_wikis}</dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Wikis curadas</dt>
+              <dd className="font-medium mt-0.5">{status.curated_wikis}</dd>
+            </div>
+          </dl>
+        </section>
+      )}
 
       {/* ── Estado del curador ─────────────────────────────────────────── */}
       <section className="rounded-lg border p-4 space-y-4">
@@ -372,10 +411,7 @@ export default function AdminCuratorPage() {
       {settings?.updated_at && (
         <p className="text-xs text-muted-foreground">
           Última modificación:{' '}
-          {new Date(settings.updated_at).toLocaleString('es-ES', {
-            dateStyle: 'medium',
-            timeStyle: 'short',
-          })}
+          {formatDate(settings.updated_at)}
           {settings.updated_by ? ` (uid: ${settings.updated_by})` : ''}
         </p>
       )}

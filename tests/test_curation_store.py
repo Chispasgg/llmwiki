@@ -93,6 +93,7 @@ def _settings_row(**overrides):
         "updated_at": _TS,
         "updated_by": None,
         "params": "{}",
+        "last_run_at": None,
     }
     row.update(overrides)
     return row
@@ -420,6 +421,15 @@ async def test_get_settings_returns_dict():
     result = await store.get_settings()
     assert result["interval_minutes"] == 120
     assert result["enabled"] is False
+    assert "last_run_at" in result
+
+
+async def test_get_settings_query_selects_last_run_at():
+    """get_settings SELECT must include last_run_at so callers receive the field."""
+    store = CurationStore(_pool(fetchrow_values=_settings_row()))
+    await store.get_settings()
+    sql = store._pool.fetchrow.call_args[0][0]
+    assert "last_run_at" in sql
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +533,50 @@ async def test_update_settings_ignores_unknown_columns_but_accepts_params():
     # no_such_col must not appear in the generated SQL
     sql: str = store._pool.execute.call_args[0][0]
     assert "no_such_col" not in sql
+
+
+# ---------------------------------------------------------------------------
+# get_status
+# ---------------------------------------------------------------------------
+
+
+async def test_get_status_returns_counts_and_last_run():
+    """get_status returns last_run_at, reviewed_wikis and curated_wikis from the DB.
+
+    reviewed_wikis counts rows in curation_watermark (one row per KB processed);
+    curated_wikis counts distinct KBs in curation_proposals with status='applied'.
+    Uses three successive fetchval calls; side_effect provides each return value.
+    """
+    pool = _pool()
+    pool.fetchval.side_effect = [_TS, 3, 2]
+    store = CurationStore(pool)
+
+    result = await store.get_status()
+
+    assert result == {"last_run_at": _TS, "reviewed_wikis": 3, "curated_wikis": 2}
+
+    sqls = [call[0][0] for call in pool.fetchval.call_args_list]
+    assert any("COUNT(DISTINCT kb_id)" in sql and "applied" in sql for sql in sqls), (
+        "curated_wikis query must use COUNT(DISTINCT kb_id) with status='applied'"
+    )
+    assert any("curation_watermark" in sql for sql in sqls), (
+        "reviewed_wikis query must read from curation_watermark"
+    )
+
+
+async def test_get_status_last_run_none():
+    """get_status returns last_run_at=None and integer zeros when no data exists."""
+    pool = _pool()
+    pool.fetchval.side_effect = [None, 0, 0]
+    store = CurationStore(pool)
+
+    result = await store.get_status()
+
+    assert result["last_run_at"] is None
+    assert result["reviewed_wikis"] == 0
+    assert isinstance(result["reviewed_wikis"], int)
+    assert result["curated_wikis"] == 0
+    assert isinstance(result["curated_wikis"], int)
 
 
 # ---------------------------------------------------------------------------

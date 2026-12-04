@@ -6,8 +6,11 @@ Endpoints:
   POST /v1/proposals/{proposal_id}/approve  — approve → 'approved' (editor+)
   POST /v1/proposals/{proposal_id}/reject   — reject → 'rejected' (editor+)
   POST /v1/kb/{kb_id}/curate-backlog        — reset watermark to epoch (editor+)
+  GET  /v1/curator/providers                — provider catalog (superadmin only)
   GET  /v1/curator/settings                 — read curator settings (superadmin only)
+  GET  /v1/curator/status                   — curator operation metrics (superadmin only)
   PUT  /v1/curator/settings                 — update curator settings (superadmin only)
+  POST /v1/curator/models                   — list available models for a provider (superadmin only)
 
 Permission model (editor+) mirrors api/services/hosted.py:706,719-729 (verify_document):
   - KB owner
@@ -86,6 +89,21 @@ class CuratorSettingsOut(BaseModel):
     params: dict = Field(default_factory=dict, description="Provider tuning parameters")
     updated_at: datetime | None
     updated_by: str | None
+
+
+class CuratorStatusOut(BaseModel):
+    """Métricas de operación del curador (solo superadmin)."""
+
+    last_run_at: datetime | None = Field(
+        None,
+        description="Momento en que terminó la última pasada real del curador; null si nunca ha corrido",
+    )
+    reviewed_wikis: int = Field(
+        ..., description="KBs recorridas al menos una vez por el curador"
+    )
+    curated_wikis: int = Field(
+        ..., description="KBs con al menos una propuesta aplicada"
+    )
 
 
 class CuratorSettingsIn(BaseModel):
@@ -337,6 +355,20 @@ async def get_curator_settings(
             detail={"message": "Curator settings not configured"},
         )
     return _serialize_settings(row)
+
+
+@router.get(
+    "/v1/curator/status",
+    response_model=CuratorStatusOut,
+    description="Métricas de operación del curador (solo superadmin).",
+)
+async def get_curator_status(
+    _sa: Annotated[str, Depends(require_superadmin)],
+    request: Request,
+) -> dict:
+    """Métricas de operación del curador (solo superadmin)."""
+    pool = request.app.state.pool
+    return await CurationStore(pool).get_status()
 
 
 @router.put("/v1/curator/settings", response_model=CuratorSettingsOut, status_code=200)
