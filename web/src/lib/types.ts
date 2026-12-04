@@ -226,3 +226,10 @@ export interface CuratorProviderSpec {
 export interface CuratorProvidersCatalog {
   providers: Record<string, CuratorProviderSpec>;
 }
+
+/** Estado de operación del curador (GET /v1/curator/status). Solo lectura. */
+export interface CuratorStatus {
+  last_run_at: string | null;
+  reviewed_wikis: number;
+  curated_wikis: number;
+}
