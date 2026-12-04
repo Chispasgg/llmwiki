@@ -113,6 +113,7 @@ async def test_enabled_calls_passes_per_kb():
     cfg = _make_cfg(enabled=True, interval=60)
     fake_llm = MagicMock()
     fake_store = MagicMock()
+    fake_store.set_last_run = AsyncMock()
 
     with (
         patch("server_main.resolve_curator_config", new=AsyncMock(return_value=cfg)),

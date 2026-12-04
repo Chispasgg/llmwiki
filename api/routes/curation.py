@@ -96,7 +96,7 @@ class CuratorStatusOut(BaseModel):
 
     last_run_at: datetime | None = Field(
         None,
-        description="Inicio de la última pasada real del curador; null si nunca ha corrido",
+        description="Momento en que terminó la última pasada real del curador; null si nunca ha corrido",
     )
     reviewed_wikis: int = Field(
         ..., description="KBs recorridas al menos una vez por el curador"
