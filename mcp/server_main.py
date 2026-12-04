@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import logging
 import os
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import asyncpg
@@ -167,6 +168,11 @@ async def _run_curator_iteration(pool, settings) -> int:
         )
     except Exception:
         logger.warning("curator: apply pass failed", exc_info=True)
+
+    try:
+        await store.set_last_run(datetime.now(timezone.utc))
+    except Exception:
+        logger.warning("curator: no se pudo sellar last_run_at", exc_info=True)
 
     return interval
 

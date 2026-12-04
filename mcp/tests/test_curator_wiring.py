@@ -144,3 +144,66 @@ async def test_llm_none_skips_passes():
     mock_gen.assert_not_called()
     mock_apply.assert_not_called()
     assert interval == 60 * 60
+
+
+# ---------------------------------------------------------------------------
+# T2 — Sellar last_run_at al final de una pasada ejecutada
+# ---------------------------------------------------------------------------
+
+
+async def test_iteration_stamps_last_run_when_enabled():
+    """Tras una pasada ejecutada (habilitado + LLM disponible), set_last_run se llama exactamente una vez."""
+    pool = _make_pool(kbs=[_KB_1])
+    cfg = _make_cfg(enabled=True, interval=60)
+    fake_llm = MagicMock()
+    fake_store = MagicMock()
+    fake_store.set_last_run = AsyncMock()
+
+    with (
+        patch("server_main.resolve_curator_config", new=AsyncMock(return_value=cfg)),
+        patch("server_main.build_curator_llm", return_value=fake_llm),
+        patch("server_main.CuratorProposalStore", return_value=fake_store),
+        patch("server_main.run_curation_pass", new=AsyncMock()),
+        patch("server_main.run_apply_pass", new=AsyncMock()),
+    ):
+        interval = await _run_curator_iteration(pool, _make_settings())
+
+    fake_store.set_last_run.assert_called_once()
+    assert interval == 60 * 60
+
+
+async def test_iteration_does_not_stamp_when_disabled():
+    """Con enabled=False, set_last_run no se llama (la función retorna antes de crear el store)."""
+    pool = _make_pool(kbs=[_KB_1])
+    cfg = _make_cfg(enabled=False, interval=30)
+    fake_store = MagicMock()
+    fake_store.set_last_run = AsyncMock()
+
+    with (
+        patch("server_main.resolve_curator_config", new=AsyncMock(return_value=cfg)),
+        patch("server_main.CuratorProposalStore", return_value=fake_store),
+    ):
+        interval = await _run_curator_iteration(pool, _make_settings())
+
+    fake_store.set_last_run.assert_not_called()
+    assert interval == 30 * 60
+
+
+async def test_iteration_stamp_failure_does_not_crash():
+    """Un fallo en set_last_run no propaga: la iteración devuelve el intervalo esperado."""
+    pool = _make_pool(kbs=[_KB_1])
+    cfg = _make_cfg(enabled=True, interval=45)
+    fake_llm = MagicMock()
+    fake_store = MagicMock()
+    fake_store.set_last_run = AsyncMock(side_effect=Exception("db error"))
+
+    with (
+        patch("server_main.resolve_curator_config", new=AsyncMock(return_value=cfg)),
+        patch("server_main.build_curator_llm", return_value=fake_llm),
+        patch("server_main.CuratorProposalStore", return_value=fake_store),
+        patch("server_main.run_curation_pass", new=AsyncMock()),
+        patch("server_main.run_apply_pass", new=AsyncMock()),
+    ):
+        interval = await _run_curator_iteration(pool, _make_settings())
+
+    assert interval == 45 * 60
