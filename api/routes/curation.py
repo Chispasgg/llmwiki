@@ -6,8 +6,11 @@ Endpoints:
   POST /v1/proposals/{proposal_id}/approve  — approve → 'approved' (editor+)
   POST /v1/proposals/{proposal_id}/reject   — reject → 'rejected' (editor+)
   POST /v1/kb/{kb_id}/curate-backlog        — reset watermark to epoch (editor+)
+  GET  /v1/curator/providers                — provider catalog (superadmin only)
   GET  /v1/curator/settings                 — read curator settings (superadmin only)
+  GET  /v1/curator/status                   — curator operation metrics (superadmin only)
   PUT  /v1/curator/settings                 — update curator settings (superadmin only)
+  POST /v1/curator/models                   — list available models for a provider (superadmin only)
 
 Permission model (editor+) mirrors api/services/hosted.py:706,719-729 (verify_document):
   - KB owner
@@ -357,7 +360,6 @@ async def get_curator_settings(
 @router.get(
     "/v1/curator/status",
     response_model=CuratorStatusOut,
-    tags=["curation"],
     description="Métricas de operación del curador (solo superadmin).",
 )
 async def get_curator_status(
