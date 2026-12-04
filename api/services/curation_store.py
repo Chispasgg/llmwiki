@@ -51,6 +51,7 @@ _SETTINGS_UPDATABLE: frozenset[str] = frozenset(
         "base_url",
         "api_key",
         "updated_by",
+        "params",
     }
 )
 
@@ -67,6 +68,20 @@ def _decode_hunks(value: Any) -> list:
     if isinstance(value, str):
         return json.loads(value)
     return list(value)
+
+
+def _decode_params(value: Any) -> dict:
+    """Normaliza el campo params a dict Python.
+
+    asyncpg devuelve columnas JSONB como str en algunas versiones del driver;
+    los mocks de test devuelven dicts directamente. Esta función garantiza
+    que el caller siempre reciba un dict, independientemente del origen.
+    """
+    if not value:
+        return {}
+    if isinstance(value, str):
+        return json.loads(value)
+    return dict(value)
 
 
 class CurationStore:
@@ -310,12 +325,16 @@ class CurationStore:
         row = await self._pool.fetchrow(
             """
             SELECT enabled, interval_minutes, provider, model,
-                   base_url, api_key, updated_at, updated_by
+                   base_url, api_key, updated_at, updated_by, params
             FROM curator_settings
             WHERE id = true
             """
         )
-        return dict(row) if row is not None else None
+        if row is None:
+            return None
+        result = dict(row)
+        result["params"] = _decode_params(result.get("params"))
+        return result
 
     async def update_settings(self, **campos: Any) -> None:
         """Actualiza columnas de curator_settings (UPDATE parcial).
@@ -323,14 +342,25 @@ class CurationStore:
         Solo se actualizan las columnas en _SETTINGS_UPDATABLE; los campos
         desconocidos se ignoran en silencio para evitar inyección SQL.
         No hace nada si no se pasa ningún campo válido.
+
+        La columna params (jsonb) recibe trato especial: el valor se serializa
+        con json.dumps y el placeholder incluye ::jsonb (igual que hunks en
+        insert_proposal). El resto de columnas no llevan cast.
         """
         pairs = [(k, v) for k, v in campos.items() if k in _SETTINGS_UPDATABLE]
         if not pairs:
             return
 
-        # Columnas con índice empezando en $1 — el primer $ se reserva para WHERE id=true,
-        # pero como el singleton siempre tiene id=true podemos omitir el parámetro de id.
-        set_parts = [f"{k} = ${i + 1}" for i, (k, _) in enumerate(pairs)]
+        # Construir SET con cast ::jsonb solo para params.
+        set_parts = []
+        values = []
+        for i, (k, v) in enumerate(pairs):
+            if k == "params":
+                set_parts.append(f"params = ${i + 1}::jsonb")
+                values.append(json.dumps(v))
+            else:
+                set_parts.append(f"{k} = ${i + 1}")
+                values.append(v)
         set_parts.append("updated_at = now()")
         sql = f"UPDATE curator_settings SET {', '.join(set_parts)} WHERE id = true"
-        await self._pool.execute(sql, *[v for _, v in pairs])
+        await self._pool.execute(sql, *values)

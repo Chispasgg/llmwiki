@@ -13,6 +13,7 @@ mcp/tests/test_apply_str_replace.py.  AsyncMock covers all asyncpg entry
 points used by CurationStore (fetchrow, fetch, fetchval, execute).
 """
 
+import json
 import os
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
@@ -91,6 +92,7 @@ def _settings_row(**overrides):
         "api_key": "",
         "updated_at": _TS,
         "updated_by": None,
+        "params": "{}",
     }
     row.update(overrides)
     return row
@@ -453,6 +455,74 @@ async def test_update_settings_no_op_when_no_allowed_fields():
     store = CurationStore(_pool())
     await store.update_settings(nonexistent="x")
     assert not store._pool.execute.called
+
+
+# ---------------------------------------------------------------------------
+# params jsonb (Task 1: columna params en curator_settings)
+# ---------------------------------------------------------------------------
+
+
+async def test_get_settings_params_decoded_from_string():
+    """get_settings decodes params from JSON string to dict (asyncpg returns jsonb as str)."""
+    store = CurationStore(
+        _pool(fetchrow_values=_settings_row(params='{"key": "value", "num": 42}'))
+    )
+    result = await store.get_settings()
+    assert result["params"] == {"key": "value", "num": 42}
+    assert isinstance(result["params"], dict)
+
+
+async def test_get_settings_params_null_returns_empty_dict():
+    """params NULL or empty string in DB is returned as empty dict, not None."""
+    store = CurationStore(_pool(fetchrow_values=_settings_row(params=None)))
+    result = await store.get_settings()
+    assert result["params"] == {}
+
+    store2 = CurationStore(_pool(fetchrow_values=_settings_row(params="")))
+    result2 = await store2.get_settings()
+    assert result2["params"] == {}
+
+
+async def test_update_settings_params_uses_jsonb_cast():
+    """update_settings serializes params with json.dumps and uses $N::jsonb placeholder."""
+    store = CurationStore(_pool())
+    await store.update_settings(params={"temperature": 0.5})
+
+    store._pool.execute.assert_awaited_once()
+    sql: str = store._pool.execute.call_args[0][0]
+    serialized: str = store._pool.execute.call_args[0][1]
+
+    assert "::jsonb" in sql, "params placeholder must include ::jsonb cast"
+    assert serialized == json.dumps({"temperature": 0.5})
+
+
+async def test_update_and_get_settings_roundtrips_params():
+    """Full round-trip: update_settings writes params, get_settings reads it back as dict."""
+    store = CurationStore(
+        _pool(
+            fetchrow_values=_settings_row(
+                params='{"temperature": 0.3, "max_tokens": 2048}'
+            )
+        )
+    )
+    await store.update_settings(
+        provider="openai", params={"temperature": 0.3, "max_tokens": 2048}
+    )
+    row = await store.get_settings()
+    assert row["params"] == {"temperature": 0.3, "max_tokens": 2048}
+
+
+async def test_update_settings_ignores_unknown_columns_but_accepts_params():
+    """Unknown kwargs are ignored; params is an allowed field and must be accepted."""
+    store = CurationStore(
+        _pool(fetchrow_values=_settings_row(params='{"temperature": 0.1}'))
+    )
+    await store.update_settings(params={"temperature": 0.1}, no_such_col="x")
+    row = await store.get_settings()
+    assert row["params"] == {"temperature": 0.1}
+    # no_such_col must not appear in the generated SQL
+    sql: str = store._pool.execute.call_args[0][0]
+    assert "no_such_col" not in sql
 
 
 # ---------------------------------------------------------------------------

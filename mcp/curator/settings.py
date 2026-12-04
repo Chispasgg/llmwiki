@@ -2,7 +2,7 @@
 
 Precedencia (BD manda, env es fallback):
   1. Base de datos: tabla ``curator_settings`` (singleton id=true).
-     Columnas: enabled, interval_minutes, provider, model, base_url, api_key.
+     Columnas: enabled, interval_minutes, provider, model, base_url, api_key, params.
   2. Variables de entorno (solo para campos vacíos en BD):
        enabled:          CURATOR_ENABLED
        interval_minutes: CURATOR_INTERVAL_MINUTES  (si BD <= 0)
@@ -20,11 +20,13 @@ Contrato de retorno de ``resolve_curator_config``:
     "api_key":          str,
     "max_tokens":       int,   # de CURATOR_LLM_MAX_TOKENS (siempre de env)
     "interval_minutes": int,   # > 0 garantizado
+    "params":           dict,  # parámetros extra del proveedor (jsonb de BD)
   }
 
 No importa de api/: cumple el aislamiento de módulos del proyecto.
 """
 
+import json
 import logging
 
 logger = logging.getLogger(__name__)
@@ -43,10 +45,10 @@ async def resolve_curator_config(pool, settings) -> dict:
 
     Returns:
         dict con claves: enabled, provider, base_url, model, api_key,
-        max_tokens, interval_minutes.
+        max_tokens, interval_minutes, params.
     """
     row = await pool.fetchrow(
-        "SELECT enabled, interval_minutes, provider, model, base_url, api_key"
+        "SELECT enabled, interval_minutes, provider, model, base_url, api_key, params"
         " FROM curator_settings WHERE id = true"
     )
 
@@ -97,6 +99,25 @@ async def resolve_curator_config(pool, settings) -> dict:
     # --- max_tokens (siempre de env; no es un ajuste del superadmin) ------------
     max_tokens = settings.CURATOR_LLM_MAX_TOKENS
 
+    # --- params (jsonb en BD; asyncpg puede devolver str o None) ---------------
+    # Patrón simétrico al helper _decode_params de curation_store (T1).
+    raw_params = row["params"] if row else None
+    if not raw_params:
+        params: dict = {}
+    elif isinstance(raw_params, str):
+        try:
+            params = json.loads(raw_params)
+        except json.JSONDecodeError:
+            # JSON corrupto en BD (p. ej. escritura truncada): fail-closed, el curador arranca
+            logger.warning(
+                "params jsonb corrupto en curator_settings; se usa {}. Valor: %r",
+                raw_params,
+            )
+            params = {}
+    else:
+        # asyncpg puede decodificar jsonb a dict directamente según configuración
+        params = raw_params
+
     return {
         "enabled": enabled,
         "provider": provider,
@@ -105,4 +126,5 @@ async def resolve_curator_config(pool, settings) -> dict:
         "api_key": api_key,
         "max_tokens": max_tokens,
         "interval_minutes": interval_minutes,
+        "params": params,
     }

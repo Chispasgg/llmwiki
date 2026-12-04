@@ -21,10 +21,13 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from config import settings
 from deps import get_user_id, is_superadmin, require_superadmin
+from services.curator_catalog import load_catalog, provider_schema, validate_params
 from services.curation_store import CurationStore
 
 router = APIRouter(tags=["curation"])
@@ -64,6 +67,15 @@ class ProposalOut(BaseModel):
     decided_by: str | None
 
 
+class ProvidersCatalogOut(BaseModel):
+    """Response model for GET /v1/curator/providers.
+
+    The 'providers' dict mirrors the structure of providers.yaml (minus secrets).
+    """
+
+    providers: dict
+
+
 class CuratorSettingsOut(BaseModel):
     enabled: bool
     interval_minutes: int
@@ -71,6 +83,7 @@ class CuratorSettingsOut(BaseModel):
     model: str | None
     base_url: str | None
     # api_key intentionally excluded — never sent to the client
+    params: dict = Field(default_factory=dict, description="Provider tuning parameters")
     updated_at: datetime | None
     updated_by: str | None
 
@@ -86,6 +99,24 @@ class CuratorSettingsIn(BaseModel):
     model: str | None = Field(None, description="LLM model name")
     base_url: str | None = Field(None, description="Provider base URL")
     api_key: str | None = Field(None, description="API key for the LLM provider")
+    params: dict | None = Field(
+        None,
+        description="Provider-specific tuning parameters (temperature, max_tokens, etc.)",
+    )
+
+
+class ListModelsIn(BaseModel):
+    provider: str = Field(
+        description="Provider identifier (e.g. ollama, openai, anthropic)"
+    )
+    base_url: str = Field(description="Base URL for the provider API")
+    api_key: str | None = Field(
+        None, description="API key (overrides stored key if provided)"
+    )
+
+
+class ListModelsOut(BaseModel):
+    models: list[str]
 
 
 # ── Serialisation helpers ────────────────────────────────────────────────────
@@ -279,6 +310,18 @@ async def curate_backlog(
 # ── Curator settings endpoints (superadmin only) ─────────────────────────────
 
 
+@router.get("/v1/curator/providers", response_model=ProvidersCatalogOut)
+async def get_providers(
+    _sa: Annotated[str, Depends(require_superadmin)],
+):
+    """Return the provider catalog so the UI can render provider-specific fields.
+
+    The catalog is loaded from providers.yaml (config/) and cached in process.
+    It never includes secrets (api keys live only in curator_settings).
+    """
+    return load_catalog()
+
+
 @router.get("/v1/curator/settings", response_model=CuratorSettingsOut)
 async def get_curator_settings(
     _sa: Annotated[str, Depends(require_superadmin)],
@@ -302,13 +345,43 @@ async def update_curator_settings(
     _sa: Annotated[str, Depends(require_superadmin)],
     request: Request,
 ):
-    """Update curator settings (superadmin only). Returns the updated settings without api_key."""
+    """Update curator settings (superadmin only). Returns the updated settings without api_key.
+
+    Params validation:
+    - provider_efectivo = body.provider or stored provider
+    - params_efectivos  = body.params  or stored params
+    - validate_params() is ALWAYS called, even when only provider changes (not params).
+      This prevents stale params from persisting when switching providers
+      (e.g. openai temperature=1.5 → anthropic where max is 1.0 → clamped to 1.0).
+    """
     pool = request.app.state.pool
     store = CurationStore(pool)
-    updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    if updates:
-        updates["updated_by"] = _sa
-        await store.update_settings(**updates)
+
+    # Fetch current row to resolve effective provider and params
+    current = await store.get_settings()
+    current_provider = current["provider"] if current else None
+    current_params: dict = current.get("params", {}) if current else {}
+
+    provider_efectivo: str = body.provider or current_provider or ""
+    params_efectivos: dict = body.params if body.params is not None else current_params
+
+    # Build updates from body fields (params is handled separately via validate_params).
+    # api_key="" is treated as "no change" — an HTML form serializes the empty field
+    # but we must not overwrite a stored key with an empty string, as that would cause
+    # a silent 401 when the curator calls the provider.
+    updates = {
+        k: v
+        for k, v in body.model_dump().items()
+        if v is not None and k != "params" and not (k == "api_key" and v == "")
+    }
+
+    # Always validate and coerce params against the effective provider.
+    # validate_params drops unknown keys and clamps values to [min, max].
+    updates["params"] = validate_params(provider_efectivo, params_efectivos)
+
+    updates["updated_by"] = _sa
+    await store.update_settings(**updates)
+
     row = await store.get_settings()
     if row is None:
         raise HTTPException(
@@ -316,3 +389,124 @@ async def update_curator_settings(
             detail={"message": "Curator settings not configured"},
         )
     return _serialize_settings(row)
+
+
+# ── List provider models (superadmin only) ───────────────────────────────────
+
+
+def _parse_models_response(data: dict, pattern: str) -> list[str]:
+    """Extract model identifiers from a provider API response.
+
+    pattern format: 'key[].field'  e.g. 'models[].name' or 'data[].id'
+    Silently returns [] on unexpected structures to avoid leaking raw provider data.
+    """
+    parts = pattern.split("[].")
+    if len(parts) != 2:
+        return []
+    key, field = parts
+    items = data.get(key, [])
+    return [item[field] for item in items if isinstance(item, dict) and field in item]
+
+
+def _build_auth_headers(schema: dict, api_key: str | None) -> dict[str, str]:
+    """Build HTTP request headers from a provider's auth block in the catalog.
+
+    Reads schema['auth']['mode']:
+      'none'      — no auth headers (e.g. Ollama)
+      'bearer'    — Authorization: Bearer {api_key}
+      'x-api-key' — x-api-key: {api_key} plus any extra_headers from the catalog
+
+    extra_headers (e.g. anthropic-version) are always included when present.
+    api_key is never logged or returned to the client.
+    """
+    auth = schema.get("auth", {})
+    mode = auth.get("mode", "none")
+    headers: dict[str, str] = dict(auth.get("extra_headers", {}))
+    if mode == "bearer" and api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    elif mode == "x-api-key" and api_key:
+        headers["x-api-key"] = api_key
+    return headers
+
+
+@router.post("/v1/curator/models", response_model=ListModelsOut)
+async def list_provider_models(
+    body: ListModelsIn,
+    _sa: Annotated[str, Depends(require_superadmin)],
+    request: Request,
+):
+    """Query a provider's models endpoint and return the available model IDs.
+
+    Superadmin only. Auth headers are derived from the provider catalog — never
+    hardcoded. The api_key is never included in error responses or logs.
+
+    api_key resolution order:
+      1. body.api_key (if provided)
+      2. stored curator_settings.api_key (if body omits it and provider needs auth)
+    """
+    schema = provider_schema(body.provider)
+    if schema is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"message": f"Unknown provider: {body.provider!r}"},
+        )
+
+    auth_mode = schema.get("auth", {}).get("mode", "none")
+    api_key = body.api_key
+    # Only fetch stored key when the provider actually needs auth and none was supplied.
+    if api_key is None and auth_mode != "none":
+        pool = request.app.state.pool
+        store = CurationStore(pool)
+        row = await store.get_settings()
+        if row is not None:
+            api_key = row.get("api_key")
+
+    # Guard: catch incomplete catalog entries before making any HTTP call.
+    models_path = schema.get("models_path")
+    models_response_pattern = schema.get("models_response")
+    if not models_path or not models_response_pattern:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "Provider catalog entry missing models_path or models_response"
+            },
+        )
+
+    headers = _build_auth_headers(schema, api_key)
+    url = body.base_url.rstrip("/") + models_path
+
+    try:
+        async with httpx.AsyncClient(timeout=settings.CURATOR_MODELS_TIMEOUT) as client:
+            resp = await client.get(url, headers=headers)
+    except httpx.TimeoutException:
+        raise HTTPException(
+            status_code=504,
+            detail={"message": "Provider request timed out"},
+        )
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=502,
+            detail={"message": "Could not reach provider"},
+        )
+
+    if resp.status_code in (401, 403):
+        raise HTTPException(
+            status_code=502,
+            detail={"message": "Provider authentication failed"},
+        )
+    if not resp.is_success:
+        raise HTTPException(
+            status_code=502,
+            detail={"message": f"Provider returned status {resp.status_code}"},
+        )
+
+    try:
+        data = resp.json()
+        models = _parse_models_response(data, models_response_pattern)
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail={"message": "Could not parse provider response"},
+        )
+
+    return {"models": models}
