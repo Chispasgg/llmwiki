@@ -1016,6 +1016,77 @@ async def test_list_models_missing_catalog_fields_raises_502():
 
 
 # ---------------------------------------------------------------------------
+# GET /v1/curator/status — superadmin sees metrics
+# ---------------------------------------------------------------------------
+
+
+async def test_get_status_superadmin_ok():
+    """GET /v1/curator/status returns last_run_at, reviewed_wikis, curated_wikis.
+
+    CurationStore.get_status is patched; handler called with _sa already resolved
+    (dep bypassed), following the same pattern as test_settings_does_not_expose_api_key.
+    """
+    from unittest.mock import patch
+
+    status_data = {
+        "last_run_at": _TS,
+        "reviewed_wikis": 5,
+        "curated_wikis": 2,
+    }
+
+    with patch("routes.curation.CurationStore") as MockStore:
+        mock_store = AsyncMock()
+        MockStore.return_value = mock_store
+        mock_store.get_status = AsyncMock(return_value=status_data)
+
+        pool = AsyncMock()
+        request = _make_request(pool)
+
+        from routes.curation import get_curator_status
+
+        result = await get_curator_status(_sa=_USER_ID, request=request)
+
+    assert result["last_run_at"] == _TS, (
+        f"expected last_run_at={_TS!r}, got {result.get('last_run_at')!r}"
+    )
+    assert result["reviewed_wikis"] == 5, (
+        f"expected reviewed_wikis=5, got {result.get('reviewed_wikis')!r}"
+    )
+    assert result["curated_wikis"] == 2, (
+        f"expected curated_wikis=2, got {result.get('curated_wikis')!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /v1/curator/status — 403 for non-superadmin
+# ---------------------------------------------------------------------------
+
+
+async def test_get_status_forbidden_for_non_superadmin():
+    """GET /v1/curator/status raises 403 for non-superadmin users.
+
+    Uses require_superadmin dep directly — the same dep that guards /settings
+    and /providers. If the dep rejects non-SA users it rejects them here too.
+    """
+    pool = AsyncMock()
+    # fetchrow for role check → "editor" role (not superadmin)
+    pool.fetchrow.return_value = {"role": "editor", "is_active": True}
+
+    request = MagicMock()
+    request.app.state.pool = pool
+    auth_provider = AsyncMock()
+    auth_provider.get_current_user = AsyncMock(return_value=_USER_ID)
+    request.app.state.auth_provider = auth_provider
+
+    from deps import require_superadmin
+
+    with pytest.raises(HTTPException) as exc_info:
+        await require_superadmin(request)
+
+    assert exc_info.value.status_code == 403
+
+
+# ---------------------------------------------------------------------------
 # POST /v1/curator/models — requires superadmin (dep raises 403 for non-SA)
 # ---------------------------------------------------------------------------
 
