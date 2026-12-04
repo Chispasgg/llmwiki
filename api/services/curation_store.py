@@ -325,7 +325,7 @@ class CurationStore:
         row = await self._pool.fetchrow(
             """
             SELECT enabled, interval_minutes, provider, model,
-                   base_url, api_key, updated_at, updated_by, params
+                   base_url, api_key, updated_at, updated_by, params, last_run_at
             FROM curator_settings
             WHERE id = true
             """
@@ -335,6 +335,35 @@ class CurationStore:
         result = dict(row)
         result["params"] = _decode_params(result.get("params"))
         return result
+
+    async def get_status(self) -> dict:
+        """Devuelve métricas de operación del curador.
+
+        Claves devueltas:
+          last_run_at    — último inicio de pase del curador (curator_settings);
+                           None si el curador nunca ha arrancado.
+          reviewed_wikis — número de KBs con marca de agua registrada
+                           (curation_watermark); cada fila representa una KB
+                           que ha pasado por el curador al menos una vez.
+          curated_wikis  — número de KBs distintas con al menos una propuesta
+                           aplicada (curation_proposals WHERE status='applied');
+                           COUNT(DISTINCT kb_id) evita contar la misma KB varias
+                           veces si tiene múltiples propuestas aplicadas.
+        """
+        last_run_at = await self._pool.fetchval(
+            "SELECT last_run_at FROM curator_settings WHERE id = true"
+        )
+        reviewed_wikis = await self._pool.fetchval(
+            "SELECT COUNT(*) FROM curation_watermark"
+        )
+        curated_wikis = await self._pool.fetchval(
+            "SELECT COUNT(DISTINCT kb_id) FROM curation_proposals WHERE status = 'applied'"
+        )
+        return {
+            "last_run_at": last_run_at,
+            "reviewed_wikis": int(reviewed_wikis),
+            "curated_wikis": int(curated_wikis),
+        }
 
     async def update_settings(self, **campos: Any) -> None:
         """Actualiza columnas de curator_settings (UPDATE parcial).
