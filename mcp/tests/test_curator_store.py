@@ -13,18 +13,6 @@ from curator.store import CuratorProposalStore
 
 
 # ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _pool(execute_value: str = "UPDATE 1") -> AsyncMock:
-    """Pool falso mínimo para tests de set_last_run."""
-    pool = AsyncMock()
-    pool.execute.return_value = execute_value
-    return pool
-
-
-# ---------------------------------------------------------------------------
 # set_last_run
 # ---------------------------------------------------------------------------
 

@@ -13,6 +13,14 @@ import type {
 const field =
   'w-full rounded-md border border-input bg-background px-3 py-2 text-sm'
 
+/** Formatea un string de fecha en 'es-ES'; devuelve '—' si la cadena no es una fecha válida. */
+function formatDate(v: string): string {
+  const d = new Date(v)
+  return !isNaN(d.getTime())
+    ? d.toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' })
+    : '—'
+}
+
 export default function AdminCuratorPage() {
   const [catalog, setCatalog] = useState<CuratorProvidersCatalog | null>(null)
   const [settings, setSettings] = useState<CuratorSettings | null>(null)
@@ -194,12 +202,7 @@ export default function AdminCuratorPage() {
             <div>
               <dt className="text-muted-foreground">Última ejecución</dt>
               <dd className="font-medium mt-0.5">
-                {status.last_run_at
-                  ? new Date(status.last_run_at).toLocaleString('es-ES', {
-                      dateStyle: 'medium',
-                      timeStyle: 'short',
-                    })
-                  : 'Nunca'}
+                {status.last_run_at ? formatDate(status.last_run_at) : 'Nunca'}
               </dd>
             </div>
             <div>
@@ -408,10 +411,7 @@ export default function AdminCuratorPage() {
       {settings?.updated_at && (
         <p className="text-xs text-muted-foreground">
           Última modificación:{' '}
-          {new Date(settings.updated_at).toLocaleString('es-ES', {
-            dateStyle: 'medium',
-            timeStyle: 'short',
-          })}
+          {formatDate(settings.updated_at)}
           {settings.updated_by ? ` (uid: ${settings.updated_by})` : ''}
         </p>
       )}

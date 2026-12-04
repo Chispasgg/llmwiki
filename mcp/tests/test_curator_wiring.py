@@ -173,19 +173,17 @@ async def test_iteration_stamps_last_run_when_enabled():
 
 
 async def test_iteration_does_not_stamp_when_disabled():
-    """Con enabled=False, set_last_run no se llama (la función retorna antes de crear el store)."""
+    """Con enabled=False, el store no se instancia (la función retorna antes de CuratorProposalStore)."""
     pool = _make_pool(kbs=[_KB_1])
     cfg = _make_cfg(enabled=False, interval=30)
-    fake_store = MagicMock()
-    fake_store.set_last_run = AsyncMock()
 
     with (
         patch("server_main.resolve_curator_config", new=AsyncMock(return_value=cfg)),
-        patch("server_main.CuratorProposalStore", return_value=fake_store),
+        patch("server_main.CuratorProposalStore") as mock_cls,
     ):
         interval = await _run_curator_iteration(pool, _make_settings())
 
-    fake_store.set_last_run.assert_not_called()
+    mock_cls.assert_not_called()
     assert interval == 30 * 60
 
 
@@ -206,4 +204,5 @@ async def test_iteration_stamp_failure_does_not_crash():
     ):
         interval = await _run_curator_iteration(pool, _make_settings())
 
+    fake_store.set_last_run.assert_called_once()
     assert interval == 45 * 60
