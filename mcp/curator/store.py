@@ -198,3 +198,18 @@ class CuratorProposalStore:
             kb_id,
             ts,
         )
+
+    # ------------------------------------------------------------------
+    # Momento de la última pasada del curador
+    # ------------------------------------------------------------------
+
+    async def set_last_run(self, ts: datetime) -> None:
+        """Sella el momento de la última pasada del curador en la fila singleton.
+
+        Solo se llama cuando la pasada se ejecuta de verdad (habilitado + LLM
+        disponible). La columna last_run_at es nullable: NULL significa «nunca».
+        """
+        await self._pool.execute(
+            "UPDATE curator_settings SET last_run_at = $1 WHERE id = true",
+            ts,
+        )
