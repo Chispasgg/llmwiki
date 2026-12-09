@@ -1,7 +1,7 @@
 'use client'
 
 import * as React from 'react'
-import { Loader2, RefreshCw } from 'lucide-react'
+import { Info, Loader2, RefreshCw } from 'lucide-react'
 import { apiFetch } from '@/lib/api'
 import { toast } from 'sonner'
 import cytoscape from 'cytoscape'
@@ -79,6 +79,9 @@ const NODE_SIZE_MAX = 48
 // Source-node size range: smaller because sources are semantic leaf nodes
 const SOURCE_SIZE_MIN = 7
 const SOURCE_SIZE_MAX = 22
+// Interaction style constants — extracted to avoid magic numbers scattered across buildStyle
+const FADED_OPACITY = 0.12
+const HIGHLIGHT_EDGE_WIDTH = 2
 
 function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
   const C = dark ? COLORS_DARK : COLORS_LIGHT
@@ -152,7 +155,7 @@ function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
     {
       // Faded: elements outside the hovered node's neighborhood recede to near-invisible
       selector: 'node.faded, edge.faded',
-      style: { opacity: 0.12 } as cytoscape.Css.Node,
+      style: { opacity: FADED_OPACITY } as cytoscape.Css.Node,
     },
     {
       // Highlighted node: the hovered node and its direct neighbors stay prominent.
@@ -169,7 +172,7 @@ function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
       selector: 'edge.highlight',
       style: {
         opacity: 1,
-        width: 2,
+        width: HIGHLIGHT_EDGE_WIDTH,
       } as cytoscape.Css.Edge,
     },
   ]
@@ -200,6 +203,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
   const [mousePos, setMousePos] = React.useState({ x: 0, y: 0 })
   const [dimensions, setDimensions] = React.useState({ width: 0, height: 0 })
   const [showSources, setShowSources] = React.useState(false)
+  const [showInfo, setShowInfo] = React.useState(false)
   const [isDark, setIsDark] = React.useState(false)
   const isDarkRef = React.useRef(false)
 
@@ -426,6 +430,9 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
     return () => {
       cy.destroy()
       cyRef.current = null
+      // Clear stale tooltip: if the pointer was over a node when Sources/focus changed,
+      // the mouseout handler never fires on the destroyed instance.
+      setHoverNodeState(null)
     }
     // isDarkRef.current intentionally not in deps: dark/light handled via cy.style() hotswap
     // onNavigateRef.current intentionally not in deps: ref mutation is not reactive
@@ -486,6 +493,40 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
         <>
           {/* Cytoscape canvas container — fills the full graph area */}
           <div ref={cyContainerCallbackRef} className="absolute inset-0" />
+
+          {/* Info panel — top-left; does not overlap controls (top-right) or legend (bottom-left) */}
+          <div className="absolute top-3 left-3 z-10">
+            <button
+              onClick={() => setShowInfo((s) => !s)}
+              className="flex items-center gap-1.5 text-[10px] text-muted-foreground bg-background/80 backdrop-blur-sm px-3 py-1.5 rounded-md border border-border hover:text-foreground transition-colors cursor-pointer"
+              title="What is this graph?"
+            >
+              <Info className="size-3" />
+              What is this?
+            </button>
+            {showInfo && (
+              <div className="mt-1.5 bg-background/80 backdrop-blur-sm border border-border rounded-md px-3 py-2.5 text-[11px] text-muted-foreground max-w-64">
+                <p className="font-medium text-foreground mb-1.5">Knowledge graph</p>
+                <p className="mb-2 leading-relaxed">
+                  Nodes are wiki pages and source documents. Edges show how they relate.
+                </p>
+                <div className="flex flex-col gap-1 mb-2">
+                  <div className="flex items-start gap-1.5">
+                    <span className="font-medium text-foreground shrink-0">links_to</span>
+                    <span>— internal link between wiki pages (the concept web)</span>
+                  </div>
+                  <div className="flex items-start gap-1.5">
+                    <span className="font-medium text-foreground shrink-0">cites</span>
+                    <span className="italic text-amber-600 dark:text-amber-400 shrink-0">dashed</span>
+                    <span>— a page citing a source document (traceability to the original material)</span>
+                  </div>
+                </div>
+                <p className="leading-relaxed">
+                  Navigate between concepts, trace where claims come from, and spot orphaned pages.
+                </p>
+              </div>
+            )}
+          </div>
 
           {/* Controls */}
           <div className="absolute top-3 right-3 flex items-center gap-3 text-[10px] text-muted-foreground bg-background/80 backdrop-blur-sm px-3 py-1.5 rounded-md border border-border">
