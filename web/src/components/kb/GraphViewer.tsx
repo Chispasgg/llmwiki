@@ -272,20 +272,6 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
     }
   }, [kbId, rebuilding, fetchGraph])
 
-  // Connection counts — used for node degree in cytoscapeElements
-  const connectionCounts = React.useMemo(() => {
-    if (!graphData) return new Map<string, { outbound: number; inbound: number }>()
-    const counts = new Map<string, { outbound: number; inbound: number }>()
-    for (const n of graphData.nodes) counts.set(n.id, { outbound: 0, inbound: 0 })
-    for (const e of graphData.edges) {
-      const s = counts.get(e.source)
-      const t = counts.get(e.target)
-      if (s) s.outbound++
-      if (t) t.inbound++
-    }
-    return counts
-  }, [graphData])
-
   // Map graph data to Cytoscape elements (replaces forceGraphData)
   const { cytoscapeElements, hasNodes, hasEdges } = React.useMemo(() => {
     if (!graphData) return { cytoscapeElements: [] as cytoscape.ElementDefinition[], hasNodes: false, hasEdges: false }
@@ -314,6 +300,21 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
 
     const nodeIds = new Set(relevantNodes.map((n) => n.id))
 
+    // Final set of visible edges: both endpoints must exist in the visible node set.
+    // Computed before node mapping so degree reflects only what is actually rendered.
+    const visibleEdges = relevantEdges.filter(
+      (e) => nodeIds.has(e.source) && nodeIds.has(e.target),
+    )
+
+    // Degree from visible edges only: a node whose sole edges were filtered out
+    // (e.g. a cites-only wiki node when showSources=false) gets degree 0 and therefore
+    // no hub label and no hub size — a visually isolated node never appears as a hub.
+    const localDegree = new Map<string, number>()
+    for (const e of visibleEdges) {
+      localDegree.set(e.source, (localDegree.get(e.source) ?? 0) + 1)
+      localDegree.set(e.target, (localDegree.get(e.target) ?? 0) + 1)
+    }
+
     const nodeEls: cytoscape.ElementDefinition[] = relevantNodes.map((n) => {
       const p = (n.path || '').toLowerCase()
       const category: 'source' | 'concept' | 'entity' | 'page' =
@@ -321,8 +322,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
         : p.includes('concepts/') ? 'concept'
         : p.includes('entities/') ? 'entity'
         : 'page'
-      const cnts = connectionCounts.get(n.id)
-      const degree = (cnts?.outbound ?? 0) + (cnts?.inbound ?? 0)
+      const degree = localDegree.get(n.id) ?? 0
       // sizeDegree: clamped degree for mapData — prevents nodes above DEGREE_CEIL from
       // growing beyond NODE_SIZE_MAX. The raw degree is kept for hub gating (>= HUB_DEGREE_THRESHOLD).
       const sizeDegree = Math.min(degree, DEGREE_CEIL)
@@ -342,8 +342,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
       }
     })
 
-    const edgeEls: cytoscape.ElementDefinition[] = relevantEdges
-      .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target))
+    const edgeEls: cytoscape.ElementDefinition[] = visibleEdges
       .map((e) => ({
         data: {
           // Include page in the id: two cites A→B with different pages would otherwise collide
@@ -360,7 +359,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
       hasNodes: nodeEls.length > 0,
       hasEdges: edgeEls.length > 0,
     }
-  }, [graphData, showSources, focusNodeId, connectionCounts])
+  }, [graphData, showSources, focusNodeId])
 
   // Mount Cytoscape when elements and the container div are ready.
   // cyContainer is set via a callback ref, so this effect fires reliably when the div appears
