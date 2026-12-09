@@ -4,9 +4,12 @@ import * as React from 'react'
 import { Loader2, RefreshCw } from 'lucide-react'
 import { apiFetch } from '@/lib/api'
 import { toast } from 'sonner'
-import dynamic from 'next/dynamic'
+import cytoscape from 'cytoscape'
 
-const ForceGraph2D = dynamic(() => import('react-force-graph-2d'), { ssr: false })
+// cytoscape-fcose ships no TypeScript declarations; require with Ext cast
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const fcose = require('cytoscape-fcose') as cytoscape.Ext
+cytoscape.use(fcose)
 
 interface GraphNode {
   id: string
@@ -59,17 +62,59 @@ const COLORS_DARK = {
   edgeHover: 'rgba(129,140,248,0.6)',
 }
 
+// Cytoscape stylesheet — base style for T1; T2 will refine sizes, label gating and theme hotswap
+function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
+  const C = dark ? COLORS_DARK : COLORS_LIGHT
+  // Edge colours with higher opacity than the ForceGraph defaults (the original visibility issue)
+  const edgeColor = dark ? 'rgba(148,163,184,0.5)' : 'rgba(100,116,139,0.45)'
+  return [
+    {
+      selector: 'node',
+      style: {
+        'background-color': C.node,
+        label: 'data(label)',
+        color: C.label,
+        'font-size': 10,
+        'text-valign': 'bottom',
+        'text-halign': 'center',
+        'text-margin-y': 4,
+        width: 24,
+        height: 24,
+      } as cytoscape.Css.Node,
+    },
+    {
+      selector: 'node[category = "concept"]',
+      style: { 'background-color': C.concept } as cytoscape.Css.Node,
+    },
+    {
+      selector: 'node[category = "entity"]',
+      style: { 'background-color': C.entity } as cytoscape.Css.Node,
+    },
+    {
+      selector: 'node[category = "source"]',
+      style: { 'background-color': C.source, width: 16, height: 16 } as cytoscape.Css.Node,
+    },
+    {
+      selector: 'edge',
+      style: {
+        'line-color': edgeColor,
+        'target-arrow-color': edgeColor,
+        'target-arrow-shape': 'triangle',
+        'curve-style': 'bezier',
+        width: 1.3,
+      } as cytoscape.Css.Edge,
+    },
+  ]
+}
+
 export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
   const containerRef = React.useRef<HTMLDivElement>(null)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const graphRef = React.useRef<any>(null)
+  const cyRef = React.useRef<cytoscape.Core | null>(null)
+  const cyContainerRef = React.useRef<HTMLDivElement>(null)
   const [graphData, setGraphData] = React.useState<GraphData | null>(null)
   const [loading, setLoading] = React.useState(true)
   const [rebuilding, setRebuilding] = React.useState(false)
   const [error, setError] = React.useState(false)
-  const hoverNodeRef = React.useRef<GraphNode | null>(null)
-  const hoverNeighborsRef = React.useRef<Set<string> | null>(null)
-  const connectionCountsRef = React.useRef<Map<string, { outbound: number; inbound: number }>>(new Map())
   const [hoverNodeState, setHoverNodeState] = React.useState<GraphNode | null>(null)
   const [mousePos, setMousePos] = React.useState({ x: 0, y: 0 })
   const [dimensions, setDimensions] = React.useState({ width: 0, height: 0 })
@@ -140,7 +185,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
     }
   }, [kbId, rebuilding, fetchGraph])
 
-  // Connection counts for tooltip
+  // Connection counts — used for node degree in cytoscapeElements
   const connectionCounts = React.useMemo(() => {
     if (!graphData) return new Map<string, { outbound: number; inbound: number }>()
     const counts = new Map<string, { outbound: number; inbound: number }>()
@@ -151,12 +196,12 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
       if (s) s.outbound++
       if (t) t.inbound++
     }
-    connectionCountsRef.current = counts
     return counts
   }, [graphData])
 
-  const forceGraphData = React.useMemo(() => {
-    if (!graphData) return { nodes: [], links: [] }
+  // Map graph data to Cytoscape elements (replaces forceGraphData)
+  const { cytoscapeElements, hasNodes, hasEdges } = React.useMemo(() => {
+    if (!graphData) return { cytoscapeElements: [] as cytoscape.ElementDefinition[], hasNodes: false, hasEdges: false }
 
     let relevantNodes = graphData.nodes
     let relevantEdges = graphData.edges
@@ -182,123 +227,78 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
 
     const nodeIds = new Set(relevantNodes.map((n) => n.id))
 
+    const nodeEls: cytoscape.ElementDefinition[] = relevantNodes.map((n) => {
+      const p = (n.path || '').toLowerCase()
+      const category: 'source' | 'concept' | 'entity' | 'page' =
+        n.source_kind !== 'wiki' ? 'source'
+        : p.includes('concepts/') ? 'concept'
+        : p.includes('entities/') ? 'entity'
+        : 'page'
+      const cnts = connectionCounts.get(n.id)
+      const degree = (cnts?.outbound ?? 0) + (cnts?.inbound ?? 0)
+      return {
+        data: {
+          id: n.id,
+          label: n.title,
+          category,
+          degree,
+          path: n.path,
+          description: n.description ?? null,
+          source_kind: n.source_kind,
+          tags: n.tags ?? [],
+        },
+      }
+    })
+
+    const edgeEls: cytoscape.ElementDefinition[] = relevantEdges
+      .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target))
+      .map((e) => ({
+        data: {
+          id: `${e.source}->${e.target}:${e.type}`,
+          source: e.source,
+          target: e.target,
+          type: e.type,
+        },
+      }))
+
     return {
-      nodes: relevantNodes.map((n) => ({ ...n })),
-      links: relevantEdges
-        .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target))
-        .map((e) => ({ source: e.source, target: e.target, type: e.type })),
+      cytoscapeElements: [...nodeEls, ...edgeEls],
+      hasNodes: nodeEls.length > 0,
+      hasEdges: edgeEls.length > 0,
     }
-  }, [graphData, showSources, focusNodeId])
+  }, [graphData, showSources, focusNodeId, connectionCounts])
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const handleNodeClick = React.useCallback(
-    (node: any) => { onNavigateToDoc?.(node.id, node.source_kind) },
-    [onNavigateToDoc],
-  )
+  // Mount Cytoscape when elements and container dimensions are ready
+  React.useEffect(() => {
+    if (!cytoscapeElements.length || dimensions.width <= 0 || !cyContainerRef.current) return
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const nodeCanvasObject = React.useCallback(
-    (node: any, ctx: CanvasRenderingContext2D, globalScale: number) => {
-      const C = isDarkRef.current ? COLORS_DARK : COLORS_LIGHT
-      const hovering = hoverNodeRef.current
-      const isHover = hovering?.id === node.id
-      const neighbors = hoverNeighborsRef.current
-      const isFaded = hovering && neighbors && !neighbors.has(node.id)
+    // Destroy any previous instance before creating a new one
+    cyRef.current?.destroy()
+    cyRef.current = cytoscape({
+      container: cyContainerRef.current,
+      elements: cytoscapeElements,
+      style: buildStyle(isDarkRef.current),
+      // 'fcose' is registered via cytoscape.use(fcose) above; cast needed since LayoutOptions
+      // only enumerates built-in layouts
+      layout: { name: 'fcose', animate: false } as cytoscape.LayoutOptions,
+    })
 
-      const isSource = node.source_kind !== 'wiki'
-      const cnts = connectionCountsRef.current.get(node.id)
-      const totalLinks = (cnts?.outbound ?? 0) + (cnts?.inbound ?? 0)
-      const radius = isSource ? 3 : Math.min(3.5 + totalLinks * 0.5, 10)
-
-      const p = (node.path || '').toLowerCase()
-      const isConcept = p.includes('concepts/')
-      const isEntity = p.includes('entities/')
-      const color = isHover ? C.hover
-        : isSource ? C.source
-        : isConcept ? C.concept
-        : isEntity ? C.entity
-        : C.node
-
-      ctx.globalAlpha = isFaded ? 0.12 : 1
-      ctx.beginPath()
-      ctx.arc(node.x!, node.y!, radius, 0, 2 * Math.PI)
-      ctx.fillStyle = color
-      ctx.fill()
-
-      if (globalScale > 1.2 || isHover) {
-        const label = node.title
-        const fontSize = Math.max(10 / globalScale, 2)
-        ctx.font = `${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`
-        ctx.textAlign = 'center'
-        ctx.textBaseline = 'top'
-        ctx.fillStyle = isHover ? (isDarkRef.current ? '#fff' : '#1e1b4b') : C.label
-        ctx.fillText(label, node.x!, node.y! + radius + 2)
-      }
-      ctx.globalAlpha = 1
-    },
-    // hoverNodeState and isDark trigger a new function ref so ForceGraph repaints on changes
+    return () => {
+      cyRef.current?.destroy()
+      cyRef.current = null
+    }
+    // isDarkRef.current intentionally not in deps: T2 adds cy.style() hotswap without rebuild
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [hoverNodeState, isDark],
-  )
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const handleNodeHover = React.useCallback((node: any) => {
-    hoverNodeRef.current = node
-    if (node && forceGraphData.links.length > 0) {
-      const neighbors = new Set<string>([node.id])
-      for (const link of forceGraphData.links) {
-        // D3 mutates link.source/target from string IDs to node objects at runtime
-        const src = link.source as string | { id: string }
-        const tgt = link.target as string | { id: string }
-        const srcId = typeof src === 'object' ? src.id : src
-        const tgtId = typeof tgt === 'object' ? tgt.id : tgt
-        if (srcId === node.id) neighbors.add(tgtId)
-        if (tgtId === node.id) neighbors.add(srcId)
-      }
-      hoverNeighborsRef.current = neighbors
-    } else {
-      hoverNeighborsRef.current = null
-    }
-    setHoverNodeState(node)
-  }, [forceGraphData.links])
+  }, [cytoscapeElements, dimensions.width, dimensions.height])
 
   const handleMouseMove = React.useCallback((e: React.MouseEvent) => {
     const rect = containerRef.current?.getBoundingClientRect()
     if (rect) setMousePos({ x: e.clientX - rect.left, y: e.clientY - rect.top })
   }, [])
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const linkColor = React.useCallback(
-    (link: any) => {
-      const C = isDarkRef.current ? COLORS_DARK : COLORS_LIGHT
-      const hovering = hoverNodeRef.current
-      if (hovering) {
-        const src = link.source as string | { id: string }
-        const tgt = link.target as string | { id: string }
-        const srcId = typeof src === 'object' ? src.id : src
-        const tgtId = typeof tgt === 'object' ? tgt.id : tgt
-        const connected = srcId === hovering.id || tgtId === hovering.id
-        if (!connected) return isDarkRef.current ? 'rgba(129,140,248,0.04)' : 'rgba(99,102,241,0.04)'
-        return C.edgeHover
-      }
-      return C.edge
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [hoverNodeState, isDark],
-  )
-
-  // Configure forces for better spacing
-  React.useEffect(() => {
-    const fg = graphRef.current
-    if (!fg) return
-    fg.d3Force('charge')?.strength(-200)
-    fg.d3Force('link')?.distance(60)
-    fg.d3ReheatSimulation()
-  }, [forceGraphData])
-
-  const hasEdges = forceGraphData.links.length > 0
-  const hasNodes = forceGraphData.nodes.length > 0
-  const ready = !loading && !error && graphData && hasNodes && hasEdges && dimensions.width > 0
+  const hasEdgesValue = hasEdges
+  const hasNodesValue = hasNodes
+  const ready = !loading && !error && graphData && hasNodesValue && hasEdgesValue && dimensions.width > 0
 
   // Determine overlay content for non-graph states
   let overlay: React.ReactNode = null
@@ -306,9 +306,9 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
     overlay = <Loader2 className="size-5 animate-spin text-muted-foreground" />
   } else if (error || !graphData) {
     overlay = <p className="text-sm text-muted-foreground">Failed to load graph data</p>
-  } else if (!hasNodes) {
+  } else if (!hasNodesValue) {
     overlay = <p className="text-sm text-muted-foreground">No documents to visualize yet</p>
-  } else if (!hasEdges) {
+  } else if (!hasEdgesValue) {
     overlay = (
       <div className="flex flex-col items-center gap-3">
         <p className="text-sm text-muted-foreground text-center max-w-xs">
@@ -336,30 +336,8 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
         <div className="absolute inset-0 flex items-center justify-center">{overlay}</div>
       ) : ready ? (
         <>
-          <ForceGraph2D
-            ref={graphRef}
-            width={dimensions.width}
-            height={dimensions.height}
-            graphData={forceGraphData}
-            nodeId="id"
-            nodeCanvasObject={nodeCanvasObject}
-            nodePointerAreaPaint={(node: any, color: string, ctx: CanvasRenderingContext2D) => {
-              ctx.beginPath()
-              ctx.arc(node.x!, node.y!, 8, 0, 2 * Math.PI)
-              ctx.fillStyle = color
-              ctx.fill()
-            }}
-            onNodeHover={handleNodeHover}
-            onNodeClick={handleNodeClick}
-            linkColor={linkColor}
-            linkWidth={1}
-            linkDirectionalArrowLength={4}
-            linkDirectionalArrowRelPos={1}
-            backgroundColor="transparent"
-            cooldownTicks={100}
-            d3AlphaDecay={0.02}
-            d3VelocityDecay={0.3}
-          />
+          {/* Cytoscape canvas container — fills the full graph area */}
+          <div ref={cyContainerRef} className="absolute inset-0" />
 
           {/* Controls */}
           <div className="absolute top-3 right-3 flex items-center gap-3 text-[10px] text-muted-foreground bg-background/80 backdrop-blur-sm px-3 py-1.5 rounded-md border border-border">
@@ -397,7 +375,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
             ))}
           </div>
 
-          {/* Hover tooltip — follows cursor */}
+          {/* Hover tooltip — follows cursor; interaction wired in T3 */}
           {hoverNodeState && (() => {
             const p = hoverNodeState.path.toLowerCase()
             const category = hoverNodeState.source_kind !== 'wiki'
