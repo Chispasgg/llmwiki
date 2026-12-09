@@ -9,7 +9,12 @@ import cytoscape from 'cytoscape'
 // cytoscape-fcose ships no TypeScript declarations; require with Ext cast
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const fcose = require('cytoscape-fcose') as cytoscape.Ext
-cytoscape.use(fcose)
+// Guard: prevent double-registration (HMR, duplicate imports in the same module system instance)
+let fcoseRegistered = false
+if (!fcoseRegistered) {
+  cytoscape.use(fcose)
+  fcoseRegistered = true
+}
 
 interface GraphNode {
   id: string
@@ -62,24 +67,46 @@ const COLORS_DARK = {
   edgeHover: 'rgba(129,140,248,0.6)',
 }
 
-// Cytoscape stylesheet — base style for T1; T2 will refine sizes, label gating and theme hotswap
+// Label gating: only nodes with degree >= this get a persistent label visible at normal zoom
+const HUB_DEGREE_THRESHOLD = 4
+// Degree ceiling for mapData — above this value nodes all get the maximum size
+const DEGREE_CEIL = 20
+// Wiki-node size range (px)
+const NODE_SIZE_MIN = 12
+const NODE_SIZE_MAX = 48
+// Source-node size range: smaller because sources are semantic leaf nodes
+const SOURCE_SIZE_MIN = 7
+const SOURCE_SIZE_MAX = 22
+
 function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
   const C = dark ? COLORS_DARK : COLORS_LIGHT
-  // Edge colours with higher opacity than the ForceGraph defaults (the original visibility issue)
+  // High-opacity edge colors: the original visibility issue in dark mode
   const edgeColor = dark ? 'rgba(148,163,184,0.5)' : 'rgba(100,116,139,0.45)'
+  // cites edges use an amber tint and dashed line to distinguish them from links_to
+  const citesColor = dark ? 'rgba(251,191,36,0.4)' : 'rgba(245,158,11,0.38)'
   return [
     {
       selector: 'node',
       style: {
         'background-color': C.node,
-        label: 'data(label)',
+        // No label by default — only hubs get persistent labels (selector below)
+        label: '',
         color: C.label,
         'font-size': 10,
         'text-valign': 'bottom',
         'text-halign': 'center',
         'text-margin-y': 4,
-        width: 24,
-        height: 24,
+        // Size scaled by degree: isolated nodes stay small, hubs grow
+        width: `mapData(degree, 0, ${DEGREE_CEIL}, ${NODE_SIZE_MIN}, ${NODE_SIZE_MAX})`,
+        height: `mapData(degree, 0, ${DEGREE_CEIL}, ${NODE_SIZE_MIN}, ${NODE_SIZE_MAX})`,
+      } as cytoscape.Css.Node,
+    },
+    {
+      // Hub nodes show their label; min-zoomed-font-size suppresses tiny text when zoomed far out
+      selector: `node[degree >= ${HUB_DEGREE_THRESHOLD}]`,
+      style: {
+        label: 'data(label)',
+        'min-zoomed-font-size': 7,
       } as cytoscape.Css.Node,
     },
     {
@@ -92,7 +119,12 @@ function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
     },
     {
       selector: 'node[category = "source"]',
-      style: { 'background-color': C.source, width: 16, height: 16 } as cytoscape.Css.Node,
+      style: {
+        'background-color': C.source,
+        // Smaller range keeps source nodes visually subordinate to wiki nodes
+        width: `mapData(degree, 0, ${DEGREE_CEIL}, ${SOURCE_SIZE_MIN}, ${SOURCE_SIZE_MAX})`,
+        height: `mapData(degree, 0, ${DEGREE_CEIL}, ${SOURCE_SIZE_MIN}, ${SOURCE_SIZE_MAX})`,
+      } as cytoscape.Css.Node,
     },
     {
       selector: 'edge',
@@ -102,6 +134,15 @@ function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
         'target-arrow-shape': 'triangle',
         'curve-style': 'bezier',
         width: 1.3,
+      } as cytoscape.Css.Edge,
+    },
+    {
+      // cites: dashed amber line — visually distinct from solid links_to
+      selector: 'edge[type = "cites"]',
+      style: {
+        'line-color': citesColor,
+        'target-arrow-color': citesColor,
+        'line-style': 'dashed',
       } as cytoscape.Css.Edge,
     },
   ]
@@ -127,6 +168,8 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
       const dark = document.documentElement.classList.contains('dark')
       isDarkRef.current = dark
       setIsDark(dark)
+      // Hotswap: recolor the existing instance without destroying and recreating it
+      cyRef.current?.style(buildStyle(dark))
     }
     update()
     const observer = new MutationObserver(update)
@@ -254,7 +297,9 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
       .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target))
       .map((e) => ({
         data: {
-          id: `${e.source}->${e.target}:${e.type}`,
+          // Include page in the id: two cites A→B with different pages would otherwise collide
+          // and Cytoscape silently discards the duplicate
+          id: `${e.source}->${e.target}:${e.type}:${e.page ?? 0}`,
           source: e.source,
           target: e.target,
           type: e.type,
@@ -274,20 +319,33 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
 
     // Destroy any previous instance before creating a new one
     cyRef.current?.destroy()
-    cyRef.current = cytoscape({
+    const cy = cytoscape({
       container: cyContainerRef.current,
       elements: cytoscapeElements,
       style: buildStyle(isDarkRef.current),
-      // 'fcose' is registered via cytoscape.use(fcose) above; cast needed since LayoutOptions
-      // only enumerates built-in layouts
-      layout: { name: 'fcose', animate: false } as cytoscape.LayoutOptions,
+      // Layout is run separately below so we can register layoutstop for cy.fit()
     })
+    cyRef.current = cy
+
+    // Run fcose with separation parameters; fit all elements after layout completes
+    const layout = cy.layout({
+      name: 'fcose',
+      animate: false,
+      nodeDimensionsIncludeLabels: true,
+      nodeRepulsion: 8000,
+      idealEdgeLength: 100,
+      nodeSeparation: 75,
+      packComponents: true,
+      quality: 'default',
+    } as cytoscape.LayoutOptions)
+    layout.on('layoutstop', () => cy.fit())
+    layout.run()
 
     return () => {
-      cyRef.current?.destroy()
+      cy.destroy()
       cyRef.current = null
     }
-    // isDarkRef.current intentionally not in deps: T2 adds cy.style() hotswap without rebuild
+    // isDarkRef.current intentionally not in deps: dark/light handled via cy.style() hotswap
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cytoscapeElements, dimensions.width, dimensions.height])
 
@@ -296,9 +354,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
     if (rect) setMousePos({ x: e.clientX - rect.left, y: e.clientY - rect.top })
   }, [])
 
-  const hasEdgesValue = hasEdges
-  const hasNodesValue = hasNodes
-  const ready = !loading && !error && graphData && hasNodesValue && hasEdgesValue && dimensions.width > 0
+  const ready = !loading && !error && graphData && hasNodes && hasEdges && dimensions.width > 0
 
   // Determine overlay content for non-graph states
   let overlay: React.ReactNode = null
@@ -306,9 +362,9 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
     overlay = <Loader2 className="size-5 animate-spin text-muted-foreground" />
   } else if (error || !graphData) {
     overlay = <p className="text-sm text-muted-foreground">Failed to load graph data</p>
-  } else if (!hasNodesValue) {
+  } else if (!hasNodes) {
     overlay = <p className="text-sm text-muted-foreground">No documents to visualize yet</p>
-  } else if (!hasEdgesValue) {
+  } else if (!hasEdges) {
     overlay = (
       <div className="flex flex-col items-center gap-3">
         <p className="text-sm text-muted-foreground text-center max-w-xs">
