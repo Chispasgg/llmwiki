@@ -490,8 +490,11 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
         <div className="absolute inset-0 flex items-center justify-center">{overlay}</div>
       ) : ready ? (
         <>
-          {/* Cytoscape canvas container — fills the full graph area */}
-          <div ref={cyContainerCallbackRef} className="absolute inset-0" />
+          {/* Cytoscape canvas container — fills the full graph area.
+              Must use h-full/w-full (not absolute inset-0): Cytoscape overrides the
+              container's position to 'relative' on init, which collapses inset-0 to
+              height 0. An explicit height resolves against the sized parent instead. */}
+          <div ref={cyContainerCallbackRef} className="h-full w-full" />
 
           {/* Info panel — top-left; does not overlap controls (top-right) or legend (bottom-left) */}
           <div className="absolute top-3 left-3 z-10">
