@@ -69,7 +69,9 @@ const COLORS_DARK = {
 
 // Label gating: only nodes with degree >= this get a persistent label visible at normal zoom
 const HUB_DEGREE_THRESHOLD = 4
-// Degree ceiling for mapData — above this value nodes all get the maximum size
+// Degree ceiling for size mapping — nodes above this get the maximum size.
+// sizeDegree = Math.min(degree, DEGREE_CEIL) is stored in node data to prevent mapData extrapolation.
+// The raw degree is preserved separately for hub detection (>= HUB_DEGREE_THRESHOLD).
 const DEGREE_CEIL = 20
 // Wiki-node size range (px)
 const NODE_SIZE_MIN = 12
@@ -96,9 +98,10 @@ function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
         'text-valign': 'bottom',
         'text-halign': 'center',
         'text-margin-y': 4,
-        // Size scaled by degree: isolated nodes stay small, hubs grow
-        width: `mapData(degree, 0, ${DEGREE_CEIL}, ${NODE_SIZE_MIN}, ${NODE_SIZE_MAX})`,
-        height: `mapData(degree, 0, ${DEGREE_CEIL}, ${NODE_SIZE_MIN}, ${NODE_SIZE_MAX})`,
+        // Size scaled by sizeDegree (clamped): isolated nodes stay small, hubs grow without
+        // the extrapolation that mapData would otherwise apply to raw degree > DEGREE_CEIL
+        width: `mapData(sizeDegree, 0, ${DEGREE_CEIL}, ${NODE_SIZE_MIN}, ${NODE_SIZE_MAX})`,
+        height: `mapData(sizeDegree, 0, ${DEGREE_CEIL}, ${NODE_SIZE_MIN}, ${NODE_SIZE_MAX})`,
       } as cytoscape.Css.Node,
     },
     {
@@ -122,8 +125,8 @@ function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
       style: {
         'background-color': C.source,
         // Smaller range keeps source nodes visually subordinate to wiki nodes
-        width: `mapData(degree, 0, ${DEGREE_CEIL}, ${SOURCE_SIZE_MIN}, ${SOURCE_SIZE_MAX})`,
-        height: `mapData(degree, 0, ${DEGREE_CEIL}, ${SOURCE_SIZE_MIN}, ${SOURCE_SIZE_MAX})`,
+        width: `mapData(sizeDegree, 0, ${DEGREE_CEIL}, ${SOURCE_SIZE_MIN}, ${SOURCE_SIZE_MAX})`,
+        height: `mapData(sizeDegree, 0, ${DEGREE_CEIL}, ${SOURCE_SIZE_MIN}, ${SOURCE_SIZE_MAX})`,
       } as cytoscape.Css.Node,
     },
     {
@@ -145,13 +148,50 @@ function buildStyle(dark: boolean): cytoscape.StylesheetStyle[] {
         'line-style': 'dashed',
       } as cytoscape.Css.Edge,
     },
+    // --- Interaction state classes ---
+    {
+      // Faded: elements outside the hovered node's neighborhood recede to near-invisible
+      selector: 'node.faded, edge.faded',
+      style: { opacity: 0.12 } as cytoscape.Css.Node,
+    },
+    {
+      // Highlighted node: the hovered node and its direct neighbors stay prominent.
+      // Also forces the label even on non-hub nodes while hovered.
+      selector: 'node.highlight',
+      style: {
+        opacity: 1,
+        label: 'data(label)',
+        'min-zoomed-font-size': 7,
+      } as cytoscape.Css.Node,
+    },
+    {
+      // Highlighted edge: edges within the hovered neighborhood stay visible and slightly thicker
+      selector: 'edge.highlight',
+      style: {
+        opacity: 1,
+        width: 2,
+      } as cytoscape.Css.Edge,
+    },
   ]
 }
 
 export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
   const containerRef = React.useRef<HTMLDivElement>(null)
   const cyRef = React.useRef<cytoscape.Core | null>(null)
-  const cyContainerRef = React.useRef<HTMLDivElement>(null)
+
+  // Callback ref: state is set when the Cytoscape container div appears in the DOM.
+  // This triggers the mount effect reliably, decoupled from dimension changes.
+  const [cyContainer, setCyContainer] = React.useState<HTMLDivElement | null>(null)
+  const cyContainerCallbackRef = React.useCallback((el: HTMLDivElement | null) => {
+    setCyContainer(el)
+  }, [])
+
+  // Keep the navigation callback in a ref so the tap handler always uses the latest version
+  // without needing to be in the mount effect's deps (which would destroy+recreate the graph
+  // on every parent render that passes a new function reference).
+  const onNavigateRef = React.useRef(onNavigateToDoc)
+  onNavigateRef.current = onNavigateToDoc
+
   const [graphData, setGraphData] = React.useState<GraphData | null>(null)
   const [loading, setLoading] = React.useState(true)
   const [rebuilding, setRebuilding] = React.useState(false)
@@ -279,13 +319,18 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
         : 'page'
       const cnts = connectionCounts.get(n.id)
       const degree = (cnts?.outbound ?? 0) + (cnts?.inbound ?? 0)
+      // sizeDegree: clamped degree for mapData — prevents nodes above DEGREE_CEIL from
+      // growing beyond NODE_SIZE_MAX. The raw degree is kept for hub gating (>= HUB_DEGREE_THRESHOLD).
+      const sizeDegree = Math.min(degree, DEGREE_CEIL)
       return {
         data: {
           id: n.id,
           label: n.title,
           category,
           degree,
+          sizeDegree,
           path: n.path,
+          file_type: n.file_type,
           description: n.description ?? null,
           source_kind: n.source_kind,
           tags: n.tags ?? [],
@@ -313,14 +358,16 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
     }
   }, [graphData, showSources, focusNodeId, connectionCounts])
 
-  // Mount Cytoscape when elements and container dimensions are ready
+  // Mount Cytoscape when elements and the container div are ready.
+  // cyContainer is set via a callback ref, so this effect fires reliably when the div appears
+  // in the DOM — not on dimension changes (resize is handled by a separate effect below).
   React.useEffect(() => {
-    if (!cytoscapeElements.length || dimensions.width <= 0 || !cyContainerRef.current) return
+    if (!cytoscapeElements.length || !cyContainer) return
 
     // Destroy any previous instance before creating a new one
     cyRef.current?.destroy()
     const cy = cytoscape({
-      container: cyContainerRef.current,
+      container: cyContainer,
       elements: cytoscapeElements,
       style: buildStyle(isDarkRef.current),
       // Layout is run separately below so we can register layoutstop for cy.fit()
@@ -341,13 +388,58 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
     layout.on('layoutstop', () => cy.fit())
     layout.run()
 
+    // --- Interaction handlers ---
+
+    // Hover: highlight the hovered node and its direct neighborhood; fade everything else.
+    // node.neighborhood() returns adjacent nodes + their connecting edges — both get .highlight.
+    cy.on('mouseover', 'node', (evt) => {
+      const node = evt.target
+      const neighborhood = node.neighborhood()
+      cy.elements().not(neighborhood).not(node).addClass('faded')
+      node.addClass('highlight')
+      neighborhood.addClass('highlight')
+
+      const d = node.data()
+      setHoverNodeState({
+        id: node.id(),
+        title: d.label as string,
+        description: (d.description as string | null | undefined) ?? null,
+        path: d.path as string,
+        file_type: d.file_type as string,
+        source_kind: d.source_kind as 'wiki' | 'source' | 'asset',
+        tags: d.tags as string[] | undefined,
+      })
+    })
+
+    cy.on('mouseout', 'node', () => {
+      cy.elements().removeClass('faded highlight')
+      setHoverNodeState(null)
+    })
+
+    // Tap (click / touch) on a node: navigate to the corresponding document
+    cy.on('tap', 'node', (evt) => {
+      const node = evt.target
+      // onNavigateRef holds the latest prop value without putting it in mount deps
+      onNavigateRef.current?.(node.id(), node.data('source_kind') as string)
+    })
+
     return () => {
       cy.destroy()
       cyRef.current = null
     }
     // isDarkRef.current intentionally not in deps: dark/light handled via cy.style() hotswap
+    // onNavigateRef.current intentionally not in deps: ref mutation is not reactive
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cytoscapeElements, dimensions.width, dimensions.height])
+  }, [cytoscapeElements, cyContainer])
+
+  // Resize effect: propagates container size changes to the existing Cytoscape instance
+  // without destroying and recreating it. Decoupled from the mount effect so that
+  // a window resize never re-runs the full layout (fix for MENOR#4 from T1).
+  React.useEffect(() => {
+    if (!cyRef.current) return
+    cyRef.current.resize()
+    cyRef.current.fit()
+  }, [dimensions])
 
   const handleMouseMove = React.useCallback((e: React.MouseEvent) => {
     const rect = containerRef.current?.getBoundingClientRect()
@@ -393,7 +485,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
       ) : ready ? (
         <>
           {/* Cytoscape canvas container — fills the full graph area */}
-          <div ref={cyContainerRef} className="absolute inset-0" />
+          <div ref={cyContainerCallbackRef} className="absolute inset-0" />
 
           {/* Controls */}
           <div className="absolute top-3 right-3 flex items-center gap-3 text-[10px] text-muted-foreground bg-background/80 backdrop-blur-sm px-3 py-1.5 rounded-md border border-border">
@@ -431,7 +523,7 @@ export function GraphViewer({ kbId, focusNodeId, onNavigateToDoc }: Props) {
             ))}
           </div>
 
-          {/* Hover tooltip — follows cursor; interaction wired in T3 */}
+          {/* Hover tooltip — follows cursor; fed by cy mouseover/mouseout handlers */}
           {hoverNodeState && (() => {
             const p = hoverNodeState.path.toLowerCase()
             const category = hoverNodeState.source_kind !== 'wiki'
