@@ -107,7 +107,8 @@ async def acusar(pool, message_id, nombre: str) -> dict:
                 """
                 SELECT m.channel_id, m.from_agent, m.to_agent, m.kind, c.name AS canal
                 FROM broker_messages m JOIN broker_channels c ON c.id = m.channel_id
-                WHERE m.id = $1 FOR UPDATE OF m
+                WHERE m.id = $1 AND m.expires_at > statement_timestamp()
+                FOR UPDATE OF m
                 """,
                 message_id,
             )

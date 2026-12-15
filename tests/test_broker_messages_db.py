@@ -207,3 +207,16 @@ async def test_pendientes_filtra_destinatario_caducados_y_ordena(pool):
         "in_reply_to",
         "created_at",
     } <= set(pend[0])
+
+
+async def test_acusar_mensaje_caducado_no_actua(pool):
+    mid = await messages.enviar(pool, "proy", "ana", "bob", "hola")
+    await pool.execute(
+        "UPDATE broker_messages SET expires_at = now() - interval '1 second' WHERE id = $1",
+        mid,
+    )
+    with pytest.raises(MensajeNoEncontrado):
+        await messages.acusar(pool, mid, "bob")
+    # No se borra (lo purga el barrido) ni se crea acuse.
+    assert await _count(pool, "mensaje") == 1
+    assert await _count(pool, "acuse") == 0
