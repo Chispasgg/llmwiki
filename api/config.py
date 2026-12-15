@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -46,6 +46,18 @@ class Settings(BaseSettings):
     WATCHER_MAX_HASH_BYTES: int = (
         100_000_000  # 100 MB — ficheros más grandes no se hashean
     )
+
+    @model_validator(mode="after")
+    def _validate_broker_pool(self):
+        # Fallo al arrancar: con MAX < 2 ninguna escucha podría tener conexión
+        # para sus consultas; con MIN > MAX asyncpg rechazaría el pool.
+        if self.BROKER_POOL_MAX_SIZE < 2:
+            raise ValueError("BROKER_POOL_MAX_SIZE debe ser >= 2")
+        if not 0 <= self.BROKER_POOL_MIN_SIZE <= self.BROKER_POOL_MAX_SIZE:
+            raise ValueError(
+                "BROKER_POOL_MIN_SIZE debe estar entre 0 y BROKER_POOL_MAX_SIZE"
+            )
+        return self
 
     @field_validator("BROKER_TRUSTED_PROXIES", mode="after")
     @classmethod
@@ -99,6 +111,14 @@ class Settings(BaseSettings):
     BROKER_HEARTBEAT_SECONDS: int = 20  # periodo del latido SSE
     BROKER_MAX_BODY_BYTES: int = 65536  # tamaño máximo del cuerpo de un mensaje (64 KB)
     BROKER_SWEEP_INTERVAL_SECONDS: int = 60  # periodo del barrido de caducidad/limpieza
+    # Pool asyncpg dedicado a las escuchas SSE del broker (cada escucha retiene una
+    # conexión mientras dura): aísla al broker del pool principal de la wiki. Cada
+    # escucha necesita además una conexión libre para sus consultas, así que el
+    # máximo debe ser >= 2 y el nº de escuchas simultáneas es como mucho MAX - 1.
+    BROKER_POOL_MIN_SIZE: int = 1
+    BROKER_POOL_MAX_SIZE: int = 20
+    # Espera máxima (s) para conseguir conexión de escucha antes de responder 503.
+    BROKER_STREAM_ACQUIRE_TIMEOUT: float = 2.0
     # IPs/CIDR de proxies inversos de confianza (JSON o CSV). Solo si el peer TCP está
     # aquí se leen X-Forwarded-For para obtener el cliente real; vacío = nunca.
     # NoDecode: sin él pydantic-settings exige JSON en el entorno y rechaza CSV/vacío.

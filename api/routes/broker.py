@@ -24,6 +24,7 @@ from services.broker.stream import event_stream
 HTTP_NOT_FOUND = 404
 HTTP_FORBIDDEN = 403
 HTTP_UNPROCESSABLE = 422
+HTTP_UNAVAILABLE = 503
 HTTP_NO_CONTENT = 204
 
 
@@ -230,19 +231,49 @@ async def responder(message_id: uuid.UUID, body: MensajeIn, request: Request):
     return {"id": str(mid)}
 
 
+async def _exigir_capacidad_de_escucha(broker_pool) -> None:
+    """503 si el pool dedicado no puede dar otra escucha (best-effort).
+
+    Cada escucha retiene una conexión y además necesita otra libre para sus
+    consultas, así que la última conexión no se concede. Hay una ventana mínima
+    entre este chequeo y la adquisición real; el aislamiento del pool de la wiki es
+    firme igualmente.
+    """
+    try:
+        async with broker_pool.acquire(timeout=settings.BROKER_STREAM_ACQUIRE_TIMEOUT):
+            # Con nuestra conexión ya contada: si ocupa el último hueco, no hay holgura.
+            sin_holgura = (
+                broker_pool.get_size() - broker_pool.get_idle_size()
+                >= broker_pool.get_max_size()
+            )
+    except TimeoutError:
+        sin_holgura = True
+    if sin_holgura:
+        raise HTTPException(
+            HTTP_UNAVAILABLE, "Broker: demasiadas escuchas activas, reintenta"
+        )
+
+
 @router.get("/stream", summary="Escucha SSE de un agente")
 async def stream(request: Request, canal: str, agente: str):
     pool = request.app.state.pool
+    broker_pool = request.app.state.broker_pool
     last_event_id = request.headers.get("last-event-id")
     with _http_errors():
         # Tras enviar las cabeceras ya no se puede cambiar el estado HTTP: los
-        # errores previsibles se resuelven antes de abrir el flujo.
+        # errores previsibles se resuelven antes de abrir el flujo. La precomprobación
+        # usa el pool principal para no gastar conexiones del pool de escuchas.
         await channels.comprobar_miembro(pool, canal, agente)
         if last_event_id:
             uuid.UUID(last_event_id)  # ValueError -> 422
+    await _exigir_capacidad_de_escucha(broker_pool)
     return StreamingResponse(
         event_stream(
-            pool, canal, agente, request.is_disconnected, last_event_id=last_event_id
+            broker_pool,
+            canal,
+            agente,
+            request.is_disconnected,
+            last_event_id=last_event_id,
         ),
         media_type="text/event-stream",
         headers={

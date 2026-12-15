@@ -12,10 +12,47 @@ from services.broker.messages import MensajeNoEncontrado
 LAN = ("127.0.0.1", 50000)
 
 
-def _client(peer=LAN, headers=None):
+class FakeBrokerPool:
+    """Pool de escuchas simulado: `acquire(timeout)` + contadores de tamaño."""
+
+    def __init__(self, size=1, idle=1, max_size=20, timeout=False):
+        self._size, self._idle, self._max, self._timeout = size, idle, max_size, timeout
+        self.acquire_timeouts = []
+
+    def get_size(self):
+        return self._size
+
+    def get_idle_size(self):
+        return self._idle
+
+    def get_max_size(self):
+        return self._max
+
+    def acquire(self, timeout=None):
+        self.acquire_timeouts.append(timeout)
+        pool = self
+
+        class _Ctx:
+            async def __aenter__(self):
+                if pool._timeout:
+                    raise TimeoutError
+                # Con la conexión del chequeo en uso: idle baja en 1.
+                pool._idle -= 1
+
+            async def __aexit__(self, *a):
+                pool._idle += 1
+
+        return _Ctx()
+
+
+PRINCIPAL = object()
+
+
+def _client(peer=LAN, headers=None, broker_pool=None):
     app = FastAPI()
     app.include_router(broker_routes.router)
-    app.state.pool = object()
+    app.state.pool = PRINCIPAL
+    app.state.broker_pool = broker_pool or FakeBrokerPool()
     transport = httpx.ASGITransport(app=app, client=peer)
     return httpx.AsyncClient(transport=transport, base_url="http://t", headers=headers)
 
@@ -344,13 +381,16 @@ async def test_stream_cabeceras_sse(monkeypatch):
     async def ok(pool, canal, agente):
         return None
 
+    bp = FakeBrokerPool()
+
     async def flujo(pool, canal, agente, is_disconnected, last_event_id=None):
+        assert pool is bp  # el SSE usa el pool dedicado, no el principal
         assert (canal, agente, last_event_id) == ("p", "a", None)
         yield ": hb\n\n"
 
     monkeypatch.setattr(broker_routes.channels, "comprobar_miembro", ok)
     monkeypatch.setattr(broker_routes, "event_stream", flujo)
-    async with _client() as c:
+    async with _client(broker_pool=bp) as c:
         r = await c.get("/v1/broker/stream", params={"canal": "p", "agente": "a"})
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/event-stream")
@@ -432,3 +472,90 @@ def test_config_trusted_proxies_invalido_falla_al_arrancar(monkeypatch):
     monkeypatch.setenv("BROKER_TRUSTED_PROXIES", "no-es-ip")
     with pytest.raises(ValueError):
         Settings()
+
+
+# ── Pool dedicado de escuchas ────────────────────────────────────────────────
+
+
+@pytest.fixture
+def stream_ok(monkeypatch):
+    visto = {"precomprobacion": None, "stream": None}
+
+    async def comprobar(pool, canal, agente):
+        visto["precomprobacion"] = pool
+
+    async def flujo(pool, canal, agente, is_disconnected, last_event_id=None):
+        visto["stream"] = pool
+        yield ": hb\n\n"
+
+    monkeypatch.setattr(broker_routes.channels, "comprobar_miembro", comprobar)
+    monkeypatch.setattr(broker_routes, "event_stream", flujo)
+    return visto
+
+
+async def _stream(bp):
+    async with _client(broker_pool=bp) as c:
+        return await c.get("/v1/broker/stream", params={"canal": "p", "agente": "a"})
+
+
+async def test_stream_usa_pool_dedicado_y_precomprueba_con_el_principal(stream_ok):
+    bp = FakeBrokerPool(size=3, idle=2, max_size=20)
+    r = await _stream(bp)
+    assert r.status_code == 200
+    assert stream_ok["stream"] is bp and stream_ok["precomprobacion"] is PRINCIPAL
+    assert bp.acquire_timeouts == [broker_routes.settings.BROKER_STREAM_ACQUIRE_TIMEOUT]
+
+
+async def test_stream_503_si_expira_la_espera_de_conexion(stream_ok):
+    r = await _stream(FakeBrokerPool(timeout=True))
+    assert r.status_code == 503 and "escuchas" in r.json()["detail"]
+    assert stream_ok["stream"] is None
+
+
+async def test_stream_503_si_no_queda_holgura_para_las_consultas_de_la_escucha(
+    stream_ok,
+):
+    # 20 de 20 en uso con la nuestra: concederla dejaría a las escuchas sin conexión
+    # libre para consultar.
+    r = await _stream(FakeBrokerPool(size=20, idle=1, max_size=20))
+    assert r.status_code == 503 and stream_ok["stream"] is None
+    # Una menos en uso: hay holgura.
+    assert (
+        await _stream(FakeBrokerPool(size=20, idle=2, max_size=20))
+    ).status_code == 200
+
+
+async def test_endpoints_cortos_usan_el_pool_principal(monkeypatch):
+    vistos = []
+
+    async def fake(pool):
+        vistos.append(pool)
+        return []
+
+    monkeypatch.setattr(broker_routes.channels, "listar_canales", fake)
+    bp = FakeBrokerPool(timeout=True)  # pool de escuchas "lleno"
+    async with _client(broker_pool=bp) as c:
+        assert (await c.get("/v1/broker/channels")).status_code == 200
+    assert vistos == [PRINCIPAL] and bp.acquire_timeouts == []
+
+
+@pytest.mark.parametrize(
+    "env,ok",
+    [
+        ({}, True),
+        ({"BROKER_POOL_MAX_SIZE": "2", "BROKER_POOL_MIN_SIZE": "2"}, True),
+        ({"BROKER_POOL_MAX_SIZE": "1", "BROKER_POOL_MIN_SIZE": "0"}, False),
+        ({"BROKER_POOL_MAX_SIZE": "5", "BROKER_POOL_MIN_SIZE": "6"}, False),
+        ({"BROKER_POOL_MIN_SIZE": "-1"}, False),
+    ],
+)
+def test_config_pool_broker_validada(monkeypatch, env, ok):
+    from config import Settings
+
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    if ok:
+        Settings()
+    else:
+        with pytest.raises(ValueError):
+            Settings()

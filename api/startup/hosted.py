@@ -23,6 +23,13 @@ async def hosted_lifespan(app: FastAPI):
 
     pool = await asyncpg.create_pool(settings.DATABASE_URL, min_size=2, max_size=10)
     app.state.pool = pool
+    # Pool dedicado a las escuchas SSE del broker: no compite con el de la wiki.
+    broker_pool = await asyncpg.create_pool(
+        settings.DATABASE_URL,
+        min_size=settings.BROKER_POOL_MIN_SIZE,
+        max_size=settings.BROKER_POOL_MAX_SIZE,
+    )
+    app.state.broker_pool = broker_pool
     app.state.mode = "hosted"
 
     auth_provider = CookieSessionAuthProvider(pool)
@@ -132,4 +139,5 @@ async def hosted_lifespan(app: FastAPI):
                 await sweep_task
             except asyncio.CancelledError:
                 pass
+    await broker_pool.close()
     await pool.close()

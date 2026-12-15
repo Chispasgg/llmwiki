@@ -5,6 +5,7 @@ El flujo SSE largo se prueba en test_broker_stream_db.py (httpx no hace streamin
 sobre ASGITransport).
 """
 
+import asyncio
 import os
 from pathlib import Path
 
@@ -49,6 +50,7 @@ async def client(pool):
     app = FastAPI()
     app.include_router(broker_routes.router)
     app.state.pool = pool
+    app.state.broker_pool = pool  # estos tests no abren flujos: da igual cuál
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
         yield c
@@ -195,3 +197,50 @@ async def test_settings_hot_reload(pool):
             "SELECT updated_at > now() - interval '1 minute' FROM broker_settings"
         )
         assert updated
+
+
+async def _get(c, url, params):
+    # Con plazo: si el endpoint se colgara (p. ej. esperando una conexión sin límite)
+    # el test falla en vez de quedarse bloqueado.
+    return await asyncio.wait_for(c.get(url, params=params), 10)
+
+
+async def _pool_de_escuchas(max_size):
+    return await asyncpg.create_pool(
+        DB_URL,
+        min_size=1,
+        max_size=max_size,
+        server_settings={"search_path": "broker_test_routes,public"},
+    )
+
+
+async def test_stream_503_con_pool_de_escuchas_lleno_y_endpoints_cortos_siguen(
+    pool, monkeypatch
+):
+    monkeypatch.setattr(broker_routes.settings, "BROKER_STREAM_ACQUIRE_TIMEOUT", 0.3)
+    bp = await _pool_de_escuchas(2)
+    app = FastAPI()
+    app.include_router(broker_routes.router)
+    app.state.pool = pool
+    app.state.broker_pool = bp
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            await c.post(f"{B}/channels", json={"name": "proy"})
+            await _unir(c, "proy", "ana")
+            params = {"canal": "proy", "agente": "ana"}
+
+            # Una escucha en curso ocupa 1 de 2: la última conexión se reserva para
+            # las consultas de las escuchas => 503 para una nueva.
+            async with bp.acquire():
+                assert (await _get(c, f"{B}/stream", params)).status_code == 503
+                # Los endpoints cortos usan el pool principal y no se enteran.
+                assert (await c.get(f"{B}/channels")).status_code == 200
+                assert (await _unir(c, "proy", "bob")) == "bob"
+
+            # Pool agotado del todo: expira la espera y también 503.
+            async with bp.acquire(), bp.acquire():
+                assert (await _get(c, f"{B}/stream", params)).status_code == 503
+                assert (await c.get(f"{B}/channels")).status_code == 200
+    finally:
+        await bp.close()
