@@ -104,3 +104,51 @@ async def test_salir_limpia_token(pool):
     await channels.salir(pool, "proy", "ana")
     row = await pool.fetchrow("SELECT left_at, listen_token FROM broker_agents")
     assert row["left_at"] is not None and row["listen_token"] is None
+
+
+async def test_unirse_usa_reloj_por_sentencia_tras_esperar_el_bloqueo(pool):
+    # ana caduca MIENTRAS unirse espera el bloqueo del canal: con now() (reloj de
+    # transacción) se la vería aún presente y se asignaría "ana-2".
+    await channels.crear_canal(pool, "proy")
+    await channels.unirse(pool, "proy", "ana")
+    await pool.execute("UPDATE broker_settings SET presence_timeout_seconds = 1")
+    await pool.execute(
+        "UPDATE broker_agents SET last_listen_at = now() - interval '0.4 seconds'"
+    )
+
+    async with pool.acquire() as holder:
+        async with holder.transaction():
+            await holder.execute(
+                "SELECT 1 FROM broker_channels WHERE name = 'proy' FOR UPDATE"
+            )
+            tarea = asyncio.create_task(channels.unirse(pool, "proy", "ana"))
+            await asyncio.sleep(1.2)  # ana expira durante la espera
+        assert await tarea == "ana"
+
+
+async def test_reactivacion_no_pisa_a_un_agente_presente(pool, monkeypatch):
+    # Simula la carrera: `_presentes` devuelve una foto obsoleta (vacía) pero ana
+    # ya está presente (escuchando). No debe resetearse su fila.
+    await channels.crear_canal(pool, "proy")
+    await channels.unirse(pool, "proy", "ana")
+    await pool.execute(
+        "UPDATE broker_agents SET last_listen_at = now(), listen_token = gen_random_uuid()"
+    )
+
+    async def foto_obsoleta(db, channel_id, timeout):
+        return []
+
+    monkeypatch.setattr(channels, "_presentes", foto_obsoleta)
+    assert await channels.unirse(pool, "proy", "ana") == "ana-2"
+    ana = await pool.fetchrow(
+        "SELECT last_listen_at, listen_token FROM broker_agents WHERE name = 'ana'"
+    )
+    assert ana["last_listen_at"] is not None and ana["listen_token"] is not None
+
+
+async def test_unirse_rechaza_sufijo_que_supera_el_limite(pool):
+    await channels.crear_canal(pool, "proy")
+    largo = "x" * channels.MAX_NAME_LENGTH
+    assert await channels.unirse(pool, "proy", largo) == largo
+    with pytest.raises(ValueError, match="demasiado largo"):
+        await channels.unirse(pool, "proy", largo)

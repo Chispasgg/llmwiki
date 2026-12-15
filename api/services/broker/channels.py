@@ -11,11 +11,15 @@ from services.broker.settings import get_settings
 # Límite de longitud de nombres de canal/agente (validación de entrada, no negocio).
 MAX_NAME_LENGTH = 128
 
-# Predicado de presencia: dentro del canal, no ha salido y ha escuchado (o se unió)
+# Intentos máximos de asignar nombre en `unirse` si otro agente resulta presente.
+MAX_JOIN_ATTEMPTS = 5
+
+# Predicado de presencia (reloj por sentencia, no de transacción: dentro de `unirse`
+# se espera el bloqueo del canal y now() quedaría obsoleto): dentro del canal, no ha salido y ha escuchado (o se unió)
 # hace menos de $N segundos. Se usa con alias `a` sobre broker_agents.
 _PRESENT_SQL = (
     "a.left_at IS NULL "
-    "AND COALESCE(a.last_listen_at, a.joined_at) > now() - ({timeout} * interval '1 second')"
+    "AND COALESCE(a.last_listen_at, a.joined_at) > statement_timestamp() - ({timeout} * interval '1 second')"
 )
 
 
@@ -114,23 +118,34 @@ async def unirse(pool, channel_name: str, nombre: str | None) -> str:
             if channel is None:
                 raise CanalNoEncontrado(f"El canal '{channel_name}' no existe")
 
-            asignado = next_free_name(
-                nombre, set(await _presentes(conn, channel["id"], timeout))
-            )
-            # `asignado` no está presente: si existe fila es de un agente que salió o
-            # expiró (reconexión) y se reactiva; si no, se inserta.
-            await conn.execute(
-                """
-                INSERT INTO broker_agents (channel_id, name)
-                VALUES ($1, $2)
-                ON CONFLICT (channel_id, name) DO UPDATE
-                   SET left_at = NULL, joined_at = now(),
-                       last_listen_at = NULL, listen_token = NULL
-                """,
-                channel["id"],
-                asignado,
-            )
-    return asignado
+            taken = set(await _presentes(conn, channel["id"], timeout))
+            for _ in range(MAX_JOIN_ATTEMPTS):
+                asignado = next_free_name(nombre, taken)
+                if len(asignado) > MAX_NAME_LENGTH:
+                    raise ValueError(
+                        "Nombre demasiado largo para asignar sufijo; usa uno más corto"
+                    )
+                # Alta o reactivación de un agente salido/expirado (reconexión). El
+                # WHERE impide pisar a uno que siga presente (p. ej. con una escucha
+                # que llegó tras calcular `taken`): en ese caso no devuelve fila.
+                row = await conn.fetchrow(
+                    f"""
+                    INSERT INTO broker_agents AS a (channel_id, name, joined_at)
+                    VALUES ($1, $2, statement_timestamp())
+                    ON CONFLICT (channel_id, name) DO UPDATE
+                       SET left_at = NULL, joined_at = statement_timestamp(),
+                           last_listen_at = NULL, listen_token = NULL
+                     WHERE NOT ({_PRESENT_SQL.format(timeout="$3::int")})
+                    RETURNING a.name
+                    """,  # noqa: S608 (fragmentos SQL fijos, valores parametrizados)
+                    channel["id"],
+                    asignado,
+                    timeout,
+                )
+                if row is not None:
+                    return row["name"]
+                taken.add(asignado)
+    raise RuntimeError("No se pudo asignar un nombre de agente; reintenta")
 
 
 async def salir(pool, channel_name: str, nombre: str) -> None:
