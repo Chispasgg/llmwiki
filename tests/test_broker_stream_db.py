@@ -12,6 +12,7 @@ from pathlib import Path
 import asyncpg
 import pytest
 from services.broker import channels, messages
+from services.broker import stream as stream_mod
 from services.broker.channels import CanalNoEncontrado
 from services.broker.stream import HEARTBEAT, event_stream
 
@@ -100,22 +101,22 @@ async def test_pendiente_al_conectar(pool):
 
 
 async def test_insert_despierta_por_notify(pool, monkeypatch):
-    # Latido largo: el mensaje solo puede llegar antes vía NOTIFY (el sondeo del
-    # latido queda fuera del plazo del test).
+    # Latido largo: el sondeo del latido no puede entregar el mensaje dentro del plazo.
     await pool.execute("UPDATE broker_settings SET heartbeat_seconds = 60")
-    escuchando = asyncio.Event()
-    add = asyncpg.Connection.add_listener
+    lectura_inicial_hecha = asyncio.Event()
+    real = stream_mod.mensajes_pendientes
 
-    async def spy_add(self, *a, **k):
-        r = await add(self, *a, **k)
-        escuchando.set()
+    async def spy(*a, **k):
+        r = await real(*a, **k)
+        lectura_inicial_hecha.set()
         return r
 
-    monkeypatch.setattr(asyncpg.Connection, "add_listener", spy_add)
+    monkeypatch.setattr(stream_mod, "mensajes_pendientes", spy)
     e = Escucha(pool)
     try:
-        await asyncio.wait_for(escuchando.wait(), PLAZO)
-        await asyncio.sleep(0.5)  # deja terminar la lectura inicial de pendientes
+        # El listener se registra ANTES de la lectura inicial: un mensaje insertado
+        # después de que ésta termine solo puede llegar por NOTIFY.
+        await asyncio.wait_for(lectura_inicial_hecha.wait(), PLAZO)
         mid = await messages.enviar(pool, "proy", "ana", "bob", "ping")
         await esperar(lambda: str(mid) in e.ids(), plazo=5)
     finally:
@@ -227,7 +228,8 @@ async def test_errores_de_entrada(pool):
         await event_stream(pool, "proy", "bob", _no_desconectado, "no-uuid").__anext__()
 
 
-async def test_limpieza_del_listener_al_cancelar(pool, monkeypatch):
+@pytest.fixture
+def espia_listener(monkeypatch):
     llamadas = {"add": 0, "remove": 0}
     add, remove = asyncpg.Connection.add_listener, asyncpg.Connection.remove_listener
 
@@ -241,9 +243,60 @@ async def test_limpieza_del_listener_al_cancelar(pool, monkeypatch):
 
     monkeypatch.setattr(asyncpg.Connection, "add_listener", spy_add)
     monkeypatch.setattr(asyncpg.Connection, "remove_listener", spy_remove)
+    return llamadas
+
+
+async def test_limpieza_al_cancelar_la_tarea_que_espera(pool, espia_listener):
     libres = pool.get_idle_size()
     e = Escucha(pool)
-    await esperar(lambda: HEARTBEAT in e.eventos)
-    await e.cerrar()
-    assert llamadas == {"add": 1, "remove": 1}
-    await esperar(lambda: pool.get_idle_size() >= libres)  # conexión devuelta
+    await esperar(
+        lambda: HEARTBEAT in e.eventos
+    )  # suspendido esperando el siguiente evento
+    e.task.cancel()
+    await asyncio.gather(e.task, return_exceptions=True)
+    assert espia_listener == {"add": 1, "remove": 1}
+    await esperar(lambda: pool.get_idle_size() >= libres)  # conexión devuelta al pool
+
+
+async def test_limpieza_con_aclose_suspendido_en_un_yield(pool, espia_listener):
+    await messages.enviar(pool, "proy", "ana", "bob", "hola")
+    libres = pool.get_idle_size()
+    gen = event_stream(pool, "proy", "bob", _no_desconectado)
+    await gen.__anext__()  # primer evento: el generador queda suspendido en el yield
+    await gen.aclose()
+    assert espia_listener == {"add": 1, "remove": 1}
+    await esperar(lambda: pool.get_idle_size() >= libres)
+
+
+async def test_escucha_sustituida_durante_la_lectura_inicial_no_emite(
+    pool, monkeypatch
+):
+    mid = await messages.enviar(pool, "proy", "ana", "bob", "hola")
+    real = stream_mod.mensajes_pendientes
+    leyendo = asyncio.Event()
+    soltar = asyncio.Event()
+    primera = {"hecha": False}
+
+    async def lenta_la_primera_vez(*a, **k):
+        r = await real(*a, **k)
+        if not primera["hecha"]:
+            primera["hecha"] = True
+            leyendo.set()
+            await soltar.wait()  # la escucha 1 se queda detenida con su lote ya leído
+        return r
+
+    monkeypatch.setattr(stream_mod, "mensajes_pendientes", lenta_la_primera_vez)
+    e1 = Escucha(pool)
+    try:
+        await asyncio.wait_for(leyendo.wait(), PLAZO)
+        e2 = Escucha(pool)  # sustituye a e1 (token nuevo)
+        try:
+            await esperar(lambda: str(mid) in e2.ids())
+            soltar.set()
+            await asyncio.wait_for(e1.task, PLAZO)  # e1 termina sin emitir
+            assert e1.eventos == []
+        finally:
+            await e2.cerrar()
+    finally:
+        soltar.set()
+        await e1.cerrar()

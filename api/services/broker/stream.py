@@ -116,7 +116,12 @@ async def event_stream(
         try:
             # Con el listener ya registrado, lo insertado antes de leer los pendientes
             # se lee aquí y lo posterior despierta al bucle: no se pierde nada.
-            for event in await nuevos():
+            eventos = await nuevos()
+            # Si otra escucha nos sustituyó (o el agente salió) mientras registrábamos
+            # el listener y leíamos, no se emite el lote: una sola escucha activa.
+            if not await _refrescar_escucha(pool, channel_id, agent_name, token):
+                return
+            for event in eventos:
                 yield event
 
             while True:
