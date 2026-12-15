@@ -37,9 +37,6 @@ CREATE TABLE IF NOT EXISTS broker_agents (
     CONSTRAINT uq_broker_agents_channel_name UNIQUE (channel_id, name)
 );
 
-CREATE INDEX IF NOT EXISTS idx_broker_agents_channel
-    ON broker_agents (channel_id);
-
 -- ── broker_messages ─────────────────────────────────────────────────────────
 -- from_agent/to_agent son nombres (texto) dentro del canal, no FKs: el mensaje
 -- debe sobrevivir a que el agente salga hasta su acuse o caducidad.
