@@ -82,6 +82,15 @@ async def hosted_lifespan(app: FastAPI):
 
         embedding_task = asyncio.create_task(_embedding_loop())
 
+    # Barrido del broker (caducidad de mensajes y limpieza de canales); 0 lo desactiva.
+    sweep_task = None
+    if settings.BROKER_SWEEP_INTERVAL_SECONDS > 0:
+        from services.broker.sweeper import sweep_loop
+
+        sweep_task = asyncio.create_task(
+            sweep_loop(pool, settings.BROKER_SWEEP_INTERVAL_SECONDS)
+        )
+
     from services.latex_templates import sync_latex_templates
 
     await sync_latex_templates(pool, settings.LATEX_TEMPLATES_DIR)
@@ -106,6 +115,12 @@ async def hosted_lifespan(app: FastAPI):
         await digest_task
     except asyncio.CancelledError:
         pass
+    if sweep_task is not None:
+        sweep_task.cancel()
+        try:
+            await sweep_task
+        except asyncio.CancelledError:
+            pass
     if embedding_task is not None:
         embedding_task.cancel()
         try:
