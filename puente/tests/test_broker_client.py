@@ -92,7 +92,13 @@ async def test_responder():
 
 
 async def test_id_hostil_no_altera_la_ruta():
-    c, reqs = _cliente(lambda r: httpx.Response(200, json={}))
+    resp = {
+        "acuse_id": None,
+        "emisor_original": "a",
+        "canal": "p",
+        "era_mensaje": False,
+    }
+    c, reqs = _cliente(lambda r: httpx.Response(200, json=resp))
     await c.acusar("../../settings?x=1#", "bob")
     assert reqs[0].url.path.startswith("/v1/broker/messages/")
     assert reqs[0].url.path.endswith("/ack")
@@ -139,3 +145,91 @@ async def test_aclose_solo_cierra_el_cliente_propio():
     propio = BrokerClient("http://b", 5)
     await propio.aclose()
     assert propio._client.is_closed
+
+
+# ── Solo 2xx es éxito ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("status", [100, 300, 301, 302, 307, 308, 399])
+async def test_las_respuestas_no_2xx_sin_cuerpo_son_error(status):
+    c, _ = _cliente(lambda r: httpx.Response(status))
+    with pytest.raises(BrokerError, match=str(status)) as exc:
+        await c.salir("proy", "ana")  # una 3xx no confirma que el broker procesara nada
+    assert exc.value.status == status
+
+
+async def test_redireccion_con_detail_json_lo_incluye():
+    c, _ = _cliente(lambda r: httpx.Response(307, json={"detail": "movido"}))
+    with pytest.raises(BrokerError, match="movido"):
+        await c.listar_canales()
+
+
+@pytest.mark.parametrize("status", [200, 201, 204, 299])
+async def test_cualquier_2xx_es_exito_en_salir(status):
+    c, _ = _cliente(lambda r: httpx.Response(status))
+    assert await c.salir("proy", "ana") is None
+
+
+# ── Cuerpo inválido en una 2xx ───────────────────────────────────────────────
+
+_HTML = "<html>secreto-del-proxy</html>"
+
+
+def _llamadas(c):
+    return {
+        "listar_canales": lambda: c.listar_canales(),
+        "crear_canal": lambda: c.crear_canal("p"),
+        "unirse": lambda: c.unirse("p", "a"),
+        "enviar": lambda: c.enviar("p", "a", "b", "x"),
+        "acusar": lambda: c.acusar(ID, "a"),
+        "responder": lambda: c.responder("p", "a", "b", ID, "x"),
+    }
+
+
+@pytest.mark.parametrize(
+    "operacion",
+    ["listar_canales", "crear_canal", "unirse", "enviar", "acusar", "responder"],
+)
+async def test_2xx_con_html_es_broker_error_sin_volcar_el_cuerpo(operacion):
+    c, _ = _cliente(lambda r: httpx.Response(200, text=_HTML))
+    with pytest.raises(BrokerError, match="inválida") as exc:
+        await _llamadas(c)[operacion]()
+    assert "secreto-del-proxy" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "operacion,cuerpo",
+    [
+        ("listar_canales", {"no": "lista"}),
+        ("crear_canal", {"name": "p"}),
+        ("unirse", {}),
+        ("unirse", {"nombre_asignado": ""}),
+        ("unirse", {"nombre_asignado": 5}),
+        ("enviar", {"otro": 1}),
+        ("enviar", []),
+        ("acusar", {"acuse_id": None}),
+        ("responder", {"id": None}),
+        ("responder", None),
+    ],
+)
+async def test_2xx_con_json_de_forma_inesperada_es_broker_error(operacion, cuerpo):
+    c, _ = _cliente(lambda r: httpx.Response(200, json=cuerpo))
+    with pytest.raises(BrokerError, match="inválida"):
+        await _llamadas(c)[operacion]()
+
+
+async def test_2xx_sin_cuerpo_donde_se_esperaba_uno_es_broker_error():
+    c, _ = _cliente(lambda r: httpx.Response(204))
+    with pytest.raises(BrokerError, match="inválida"):
+        await c.enviar("p", "a", "b", "x")
+
+
+async def test_acusar_acepta_acuse_id_nulo():
+    resp = {
+        "acuse_id": None,
+        "emisor_original": "ana",
+        "canal": "p",
+        "era_mensaje": False,
+    }
+    c, _ = _cliente(lambda r: httpx.Response(200, json=resp))
+    assert (await c.acusar(ID, "bob"))["acuse_id"] is None

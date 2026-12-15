@@ -54,3 +54,15 @@ def test_vacios_cuentan_como_no_definidos():
 def test_invalidos_fallan_nombrando_la_clave(env, campo):
     with pytest.raises(ConfigError, match=campo):
         load_config(env)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["ftp://usuario:clave-secreta@host", "http://", "usuario:clave-secreta@host:8080"],
+)
+def test_el_error_de_url_no_reproduce_el_valor(url):
+    with pytest.raises(ConfigError) as exc:
+        load_config({"ENJAMBRE_BROKER_URL": url})
+    mensaje = str(exc.value)
+    assert "ENJAMBRE_BROKER_URL" in mensaje
+    assert "clave-secreta" not in mensaje and url not in mensaje

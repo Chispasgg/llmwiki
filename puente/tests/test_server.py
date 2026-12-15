@@ -17,11 +17,14 @@ class BrokerFalso:
     def __init__(self, asignado="ana"):
         self.peticiones = []
         self.asignado = asignado
+        self.fallar = False
 
     def __call__(self, request: httpx.Request):
         cuerpo = json.loads(request.content) if request.content else None
         self.peticiones.append((request.method, request.url.path, cuerpo))
         ruta = request.url.path
+        if ruta.endswith("/join") and self.fallar:
+            return httpx.Response(409, json={"detail": "conflicto"})
         if ruta.endswith("/join"):
             return httpx.Response(200, json={"nombre_asignado": self.asignado})
         if ruta.endswith("/leave"):
@@ -120,11 +123,121 @@ async def test_enviar_usa_mi_nombre_y_el_canal_guardados():
     )
 
 
-async def test_enviar_con_canal_explicito_lo_prefiere():
+async def test_enviar_y_responder_con_canal_igual_al_de_la_sesion_ok():
     srv, falso = _servidor()
     await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
-    await _llamar(srv, "enviar", {"para": "bob", "body": "x", "canal": "otro"})
-    assert falso.peticiones[-1][2]["canal"] == "otro"
+    await _llamar(srv, "enviar", {"para": "bob", "body": "x", "canal": "proy"})
+    await _llamar(
+        srv,
+        "responder",
+        {"message_id": ID, "para": "bob", "body": "x", "canal": " proy "},
+    )
+    assert [p[2]["canal"] for p in falso.peticiones[-2:]] == ["proy", "proy"]
+
+
+@pytest.mark.parametrize("herramienta", ["enviar", "responder"])
+async def test_canal_distinto_al_de_la_sesion_es_error_y_no_llama_al_broker(
+    herramienta,
+):
+    srv, falso = _servidor()
+    await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    llamadas = len(falso.peticiones)
+    args = {"para": "bob", "body": "x", "canal": "otro"}
+    if herramienta == "responder":
+        args["message_id"] = ID
+    with pytest.raises(Exception, match="proy.*otro|otro"):
+        await _llamar(srv, herramienta, args)
+    assert len(falso.peticiones) == llamadas
+
+
+# ── Una sola membresía ───────────────────────────────────────────────────────
+
+
+async def test_unirse_a_otro_canal_estando_unido_es_error_y_conserva_la_sesion():
+    srv, falso = _servidor()
+    await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    llamadas = len(falso.peticiones)
+    with pytest.raises(Exception, match="salir"):
+        await _llamar(srv, "unirse", {"canal": "otro", "nombre": "ana"})
+    assert len(falso.peticiones) == llamadas  # no llegó al broker
+    await _llamar(srv, "enviar", {"para": "bob", "body": "x"})
+    assert falso.peticiones[-1][2]["canal"] == "proy"  # la sesión sigue intacta
+
+
+async def test_volver_a_unirse_al_mismo_canal_es_idempotente_y_refresca_el_nombre():
+    srv, falso = _servidor(asignado="ana")
+    await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    falso.asignado = "ana-2"
+    r = await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    assert r == {"canal": "proy", "nombre_asignado": "ana-2"}
+    await _llamar(srv, "enviar", {"para": "bob", "body": "x"})
+    assert falso.peticiones[-1][2]["de"] == "ana-2"
+
+
+async def test_tras_salir_se_puede_unir_a_otro_canal():
+    srv, falso = _servidor()
+    await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    await _llamar(srv, "salir")
+    r = await _llamar(srv, "unirse", {"canal": "otro", "nombre": "ana"})
+    assert r["canal"] == "otro"
+
+
+async def test_unirse_fallido_no_pisa_la_membresia_existente():
+    srv, falso = _servidor()
+    await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    falso.fallar = True
+    with pytest.raises(Exception, match="Broker 409"):
+        await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    falso.fallar = False
+    await _llamar(srv, "enviar", {"para": "bob", "body": "x"})
+    assert falso.peticiones[-1][2]["de"] == "ana"
+
+
+# ── ENJAMBRE_CANAL solo es el valor por defecto de `unirse` ──────────────────
+
+
+async def test_unirse_sin_canal_usa_enjambre_canal():
+    srv, falso = _servidor({"ENJAMBRE_CANAL": "por-defecto", "ENJAMBRE_NOMBRE": "ana"})
+    r = await _llamar(srv, "unirse")
+    assert r["canal"] == "por-defecto"
+    assert falso.peticiones[0][2]["canal"] == "por-defecto"
+
+
+async def test_unirse_sin_canal_ni_enjambre_canal_es_error():
+    srv, falso = _servidor({"ENJAMBRE_NOMBRE": "ana"})
+    with pytest.raises(Exception, match="ENJAMBRE_CANAL"):
+        await _llamar(srv, "unirse")
+    assert falso.peticiones == []
+
+
+async def test_enjambre_canal_no_vale_como_canal_de_envio_sin_unirse():
+    srv, falso = _servidor({"ENJAMBRE_CANAL": "por-defecto", "ENJAMBRE_NOMBRE": "ana"})
+    with pytest.raises(Exception, match="unirse"):
+        await _llamar(srv, "enviar", {"para": "bob", "body": "x"})
+    assert falso.peticiones == []
+
+
+# ── Nombre de solo espacios ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("nombre", ["   ", "\t\n", ""])
+async def test_nombre_de_solo_espacios_usa_el_entorno(nombre):
+    srv, falso = _servidor({"ENJAMBRE_NOMBRE": "del-entorno"})
+    await _llamar(srv, "unirse", {"canal": "proy", "nombre": nombre})
+    assert falso.peticiones[0][2]["nombre"] == "del-entorno"
+
+
+async def test_nombre_de_solo_espacios_sin_entorno_es_error():
+    srv, falso = _servidor()
+    with pytest.raises(Exception, match="ENJAMBRE_NOMBRE"):
+        await _llamar(srv, "unirse", {"canal": "proy", "nombre": "   "})
+    assert falso.peticiones == []
+
+
+async def test_el_nombre_con_espacios_alrededor_se_normaliza():
+    srv, falso = _servidor()
+    await _llamar(srv, "unirse", {"canal": " proy ", "nombre": "  ana  "})
+    assert falso.peticiones[0][2] == {"canal": "proy", "nombre": "ana"}
 
 
 async def test_acusar_usa_mi_nombre_y_devuelve_los_datos_del_emisor():
@@ -153,35 +266,19 @@ async def test_responder_usa_mi_nombre_y_el_id_como_in_reply_to():
     )
 
 
-async def test_canal_por_defecto_del_entorno_si_no_hay_sesion_de_canal():
-    srv, falso = _servidor({"ENJAMBRE_CANAL": "por-defecto"})
-    await _llamar(srv, "unirse", {"canal": "por-defecto", "nombre": "ana"})
-    await _llamar(srv, "salir")
-    # tras salir se limpia la sesión; sin canal ni sesión usa ENJAMBRE_CANAL pero falta nombre
-    with pytest.raises(Exception, match="unirse"):
-        await _llamar(srv, "enviar", {"para": "bob", "body": "x"})
-
-
 @pytest.mark.parametrize(
     "herramienta,args",
     [
         ("enviar", {"para": "bob", "body": "x"}),
         ("acusar", {"message_id": ID}),
         ("responder", {"message_id": ID, "para": "ana", "body": "x"}),
-        ("salir", {"canal": "proy"}),
+        ("salir", {}),
     ],
 )
 async def test_sin_unirse_primero_error_claro(herramienta, args):
     srv, falso = _servidor()
     with pytest.raises(Exception, match="unirse"):
         await _llamar(srv, herramienta, args)
-    assert falso.peticiones == []
-
-
-async def test_enviar_sin_canal_alguno_error_claro():
-    srv, falso = _servidor()
-    with pytest.raises(Exception, match="canal"):
-        await _llamar(srv, "enviar", {"para": "bob", "body": "x"})
     assert falso.peticiones == []
 
 

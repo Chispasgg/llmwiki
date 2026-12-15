@@ -27,18 +27,21 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
     mcp = FastMCP("enjambre")
     sesion = Sesion()
 
-    def mi_nombre() -> str:
-        if not sesion.nombre:
-            raise ValueError("Aún no te has unido a ningún canal: usa `unirse` primero")
-        return sesion.nombre
+    def membresia(canal: str | None = None) -> tuple[str, str]:
+        """(canal, nombre) de la única membresía de la sesión.
 
-    def canal_efectivo(canal: str | None) -> str:
-        elegido = canal or sesion.canal or config.canal
-        if not elegido:
+        El puente gestiona UNA membresía: operar con el nombre de un canal en otro
+        sería actuar con la identidad equivocada, así que un `canal` explícito debe
+        coincidir con el de la sesión.
+        """
+        if not sesion.canal or not sesion.nombre:
+            raise ValueError("Aún no te has unido a ningún canal: usa `unirse` primero")
+        if canal and canal.strip() != sesion.canal:
             raise ValueError(
-                "Indica el canal, únete a uno con `unirse` o define ENJAMBRE_CANAL"
+                f"Estás unido a '{sesion.canal}', no a '{canal.strip()}': "
+                "usa `salir` y luego `unirse` para cambiar de canal"
             )
-        return elegido
+        return sesion.canal, sesion.nombre
 
     @mcp.tool()
     async def listar_canales() -> list[dict]:
@@ -54,37 +57,45 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
         return await broker.crear_canal(name)
 
     @mcp.tool()
-    async def unirse(canal: str, nombre: str | None = None) -> dict:
+    async def unirse(canal: str | None = None, nombre: str | None = None) -> dict:
         """Te une a un canal existente con tu nombre de sesión.
 
-        `nombre` es opcional si el puente tiene ENJAMBRE_NOMBRE. Si ya hay alguien
-        presente con ese nombre, el broker te asigna un sufijo (`nombre-2`): el
-        devuelto en `nombre_asignado` es el que debes considerar tuyo.
+        Solo puedes estar en un canal a la vez: para cambiar, usa `salir` antes.
+        Volver a unirte al mismo canal es inocuo. `canal` es opcional si el puente
+        tiene ENJAMBRE_CANAL; `nombre` lo es si tiene ENJAMBRE_NOMBRE. Si ya hay
+        alguien presente con ese nombre, el broker te asigna un sufijo (`nombre-2`):
+        el devuelto en `nombre_asignado` es el que debes considerar tuyo.
         """
-        elegido = nombre or config.nombre
+        destino = (canal or "").strip() or config.canal
+        if not destino:
+            raise ValueError("Indica `canal` o define ENJAMBRE_CANAL")
+        # strip ANTES de la precedencia: un nombre de solo espacios cuenta como ausente.
+        elegido = (nombre or "").strip() or config.nombre
         if not elegido:
             raise ValueError("Indica `nombre` o define ENJAMBRE_NOMBRE")
-        asignado = await broker.unirse(canal, elegido)
-        sesion.canal, sesion.nombre = canal, asignado
-        return {"canal": canal, "nombre_asignado": asignado}
+        if sesion.canal and sesion.canal != destino:
+            raise ValueError(f"Ya estás unido a '{sesion.canal}': usa `salir` primero")
+        asignado = await broker.unirse(destino, elegido)
+        sesion.canal, sesion.nombre = destino, asignado
+        return {"canal": destino, "nombre_asignado": asignado}
 
     @mcp.tool()
-    async def salir(canal: str | None = None) -> dict:
-        """Sale del canal indicado (por defecto, el actual)."""
-        destino = canal_efectivo(canal)
-        await broker.salir(destino, mi_nombre())
-        if sesion.canal == destino:
-            sesion.canal = sesion.nombre = None
-        return {"canal": destino, "salido": True}
+    async def salir() -> dict:
+        """Sale del canal al que estás unido."""
+        canal, nombre = membresia()
+        await broker.salir(canal, nombre)
+        sesion.canal = sesion.nombre = None
+        return {"canal": canal, "salido": True}
 
     @mcp.tool()
     async def enviar(para: str, body: str, canal: str | None = None) -> dict:
-        """Envía un mensaje al agente `para` (debe estar presente en el canal).
+        """Envía un mensaje al agente `para` (debe estar presente en tu canal).
 
+        `canal` es opcional y, si se indica, debe ser aquel al que estás unido.
         Devuelve el `id` del mensaje. La respuesta o el acuse te llegan por tu escucha.
         """
-        id_ = await broker.enviar(canal_efectivo(canal), mi_nombre(), para, body)
-        return {"id": id_}
+        destino, mi_nombre = membresia(canal)
+        return {"id": await broker.enviar(destino, mi_nombre, para, body)}
 
     @mcp.tool()
     async def acusar(message_id: str) -> dict:
@@ -92,7 +103,8 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
 
         Devuelve `emisor_original` y `canal`: úsalos para `responder` después.
         """
-        return await broker.acusar(message_id, mi_nombre())
+        _, mi_nombre = membresia()
+        return await broker.acusar(message_id, mi_nombre)
 
     @mcp.tool()
     async def responder(
@@ -100,11 +112,11 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
     ) -> dict:
         """Envía el resultado de un mensaje a su emisor (`para`), ligado a `message_id`.
 
-        Puede hacerse aunque ya hayas acusado el mensaje original.
+        Puede hacerse aunque ya hayas acusado el mensaje original. `canal` es opcional
+        y, si se indica, debe ser aquel al que estás unido.
         """
-        id_ = await broker.responder(
-            canal_efectivo(canal), mi_nombre(), para, message_id, body
-        )
+        destino, mi_nombre = membresia(canal)
+        id_ = await broker.responder(destino, mi_nombre, para, message_id, body)
         return {"id": id_}
 
     return mcp

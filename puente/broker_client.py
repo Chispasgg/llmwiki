@@ -32,6 +32,19 @@ def _detalle(resp: httpx.Response) -> str:
     return str(detail) if detail else (resp.reason_phrase or "error")
 
 
+def _exigir(datos, tipo: type, campos: tuple[str, ...] = ()):
+    """Valida la forma de una respuesta 2xx antes de usarla."""
+    if not isinstance(datos, tipo) or (campos and not all(c in datos for c in campos)):
+        raise BrokerError("Respuesta inválida del broker: formato inesperado")
+    return datos
+
+
+def _texto(valor) -> str:
+    if not isinstance(valor, str) or not valor:
+        raise BrokerError("Respuesta inválida del broker: formato inesperado")
+    return valor
+
+
 class BrokerClient:
     def __init__(
         self,
@@ -49,31 +62,44 @@ class BrokerClient:
             await self._client.aclose()
 
     async def _request(self, method: str, ruta: str, **kwargs):
+        """Devuelve el JSON de una respuesta 2xx (None si no hay cuerpo).
+
+        Solo 2xx es éxito: httpx no sigue redirecciones, así que una 3xx llega tal cual
+        y debe tratarse como fallo, no como confirmación.
+        """
         try:
             resp = await self._client.request(method, PREFIJO + ruta, **kwargs)
         except httpx.TransportError as e:
             raise BrokerError(
                 f"No se pudo contactar con el broker: {e.__class__.__name__}"
             ) from e
-        if resp.status_code >= 400:
+        if not 200 <= resp.status_code < 300:
             raise BrokerError(
                 f"Broker {resp.status_code}: {_detalle(resp)}", resp.status_code
             )
         if resp.status_code == 204 or not resp.content:
             return None
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError:
+            # Sin volcar el cuerpo: puede ser HTML arbitrario de un proxy.
+            raise BrokerError(
+                f"Respuesta inválida del broker ({resp.status_code}): no es JSON",
+                resp.status_code,
+            ) from None
 
     async def listar_canales(self) -> list[dict]:
-        return await self._request("GET", "/channels")
+        return _exigir(await self._request("GET", "/channels"), list)
 
     async def crear_canal(self, name: str) -> dict:
-        return await self._request("POST", "/channels", json={"name": name})
+        r = await self._request("POST", "/channels", json={"name": name})
+        return _exigir(r, dict, ("id", "name"))
 
     async def unirse(self, canal: str, nombre: str) -> str:
         r = await self._request(
             "POST", "/join", json={"canal": canal, "nombre": nombre}
         )
-        return r["nombre_asignado"]
+        return _texto(_exigir(r, dict, ("nombre_asignado",))["nombre_asignado"])
 
     async def salir(self, canal: str, nombre: str) -> None:
         await self._request("POST", "/leave", json={"canal": canal, "nombre": nombre})
@@ -84,15 +110,16 @@ class BrokerClient:
             "/messages",
             json={"canal": canal, "de": de, "para": para, "body": body},
         )
-        return r["id"]
+        return _texto(_exigir(r, dict, ("id",))["id"])
 
     async def acusar(self, message_id: str, nombre: str) -> dict:
         # El id lo aporta el agente: se codifica para que no pueda alterar la ruta.
-        return await self._request(
+        r = await self._request(
             "POST",
             f"/messages/{quote(message_id, safe='')}/ack",
             json={"nombre": nombre},
         )
+        return _exigir(r, dict, ("acuse_id", "emisor_original", "canal", "era_mensaje"))
 
     async def responder(
         self, canal: str, de: str, para: str, in_reply_to: str, body: str
@@ -102,4 +129,4 @@ class BrokerClient:
             f"/messages/{quote(in_reply_to, safe='')}/reply",
             json={"canal": canal, "de": de, "para": para, "body": body},
         )
-        return r["id"]
+        return _texto(_exigir(r, dict, ("id",))["id"])

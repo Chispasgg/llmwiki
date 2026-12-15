@@ -8,7 +8,8 @@ Claves:
   ENJAMBRE_NOMBRE        Nombre de sesión del agente. Sin valor por defecto.
   ENJAMBRE_ENTREGA       Modo de entrega: 'canal' o 'escucha'. Por defecto 'escucha'.
                          (Lo usan los modos de entrega; las herramientas no lo leen.)
-  ENJAMBRE_CANAL         Canal por defecto. Opcional.
+  ENJAMBRE_CANAL         Canal por defecto de `unirse` cuando se llama sin canal. Opcional.
+                         El resto de operaciones usan siempre el canal de la sesión.
   ENJAMBRE_HTTP_TIMEOUT  Timeout (s) de las peticiones HTTP al broker. Por defecto 10.
 """
 
@@ -47,7 +48,9 @@ def load_config(env: Mapping[str, str]) -> PuenteConfig:
     broker_url = (env.get("ENJAMBRE_BROKER_URL") or _DEFAULT_BROKER_URL).strip()
     partes = urlsplit(broker_url)
     if partes.scheme not in ("http", "https") or not partes.netloc:
-        raise ConfigError(f"ENJAMBRE_BROKER_URL no es una URL http(s): {broker_url!r}")
+        # No se reproduce el valor: una URL con credenciales pegada por error acabaría
+        # en stderr.
+        raise ConfigError("ENJAMBRE_BROKER_URL debe ser una URL http(s) con host")
 
     entrega = (env.get("ENJAMBRE_ENTREGA") or _DEFAULT_ENTREGA).strip()
     if entrega not in ENTREGAS:
