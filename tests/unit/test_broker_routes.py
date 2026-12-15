@@ -1,5 +1,6 @@
 """Tests de api/routes/broker.py sin BD: servicios simulados, app mínima."""
 
+import asyncio
 import uuid
 
 import httpx
@@ -539,23 +540,104 @@ async def test_endpoints_cortos_usan_el_pool_principal(monkeypatch):
     assert vistos == [PRINCIPAL] and bp.acquire_timeouts == []
 
 
+_VARS_POOL = (
+    "BROKER_POOL_MIN_SIZE",
+    "BROKER_POOL_MAX_SIZE",
+    "BROKER_STREAM_ACQUIRE_TIMEOUT",
+    "BROKER_POOL_CLOSE_TIMEOUT",
+)
+
+
+def _settings(monkeypatch, env):
+    """Settings puro: sin .env y sin variables BROKER_POOL_*/BROKER_STREAM_* heredadas."""
+    from config import Settings
+
+    for v in _VARS_POOL:
+        monkeypatch.delenv(v, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    return Settings(_env_file=None)
+
+
+def test_config_pool_broker_valores_por_defecto(monkeypatch):
+    st = _settings(monkeypatch, {})
+    assert (st.BROKER_POOL_MIN_SIZE, st.BROKER_POOL_MAX_SIZE) == (1, 20)
+    assert st.BROKER_STREAM_ACQUIRE_TIMEOUT == 2.0
+    assert st.BROKER_POOL_CLOSE_TIMEOUT == 5.0
+
+
 @pytest.mark.parametrize(
     "env,ok",
     [
-        ({}, True),
         ({"BROKER_POOL_MAX_SIZE": "2", "BROKER_POOL_MIN_SIZE": "2"}, True),
+        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "0.5"}, True),
         ({"BROKER_POOL_MAX_SIZE": "1", "BROKER_POOL_MIN_SIZE": "0"}, False),
         ({"BROKER_POOL_MAX_SIZE": "5", "BROKER_POOL_MIN_SIZE": "6"}, False),
         ({"BROKER_POOL_MIN_SIZE": "-1"}, False),
+        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "0"}, False),
+        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "-1"}, False),
+        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "inf"}, False),
+        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "nan"}, False),
+        ({"BROKER_POOL_CLOSE_TIMEOUT": "0"}, False),
+        ({"BROKER_POOL_CLOSE_TIMEOUT": "inf"}, False),
     ],
 )
 def test_config_pool_broker_validada(monkeypatch, env, ok):
-    from config import Settings
-
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
     if ok:
-        Settings()
+        _settings(monkeypatch, env)
     else:
         with pytest.raises(ValueError):
-            Settings()
+            _settings(monkeypatch, env)
+
+
+async def test_stream_rechaza_por_capacidad_antes_de_tocar_el_pool_principal(
+    monkeypatch,
+):
+    llamadas = []
+
+    async def comprobar(pool, canal, agente):
+        llamadas.append(pool)
+
+    async def flujo(pool, canal, agente, is_disconnected, last_event_id=None):
+        yield ": hb\n\n"
+
+    monkeypatch.setattr(broker_routes.channels, "comprobar_miembro", comprobar)
+    monkeypatch.setattr(broker_routes, "event_stream", flujo)
+    r = await _stream(FakeBrokerPool(timeout=True))
+    assert r.status_code == 503
+    assert llamadas == []  # el pool principal no se usó
+    # Con capacidad, sí se precomprueba (y 404/422 siguen mapeándose).
+    r = await _stream(FakeBrokerPool(size=3, idle=2))
+    assert llamadas == [PRINCIPAL]
+
+
+# ── Cierre acotado de pools (startup/hosted.py) ──────────────────────────────
+
+
+class _PoolCierre:
+    def __init__(self, cuelga):
+        self.cuelga, self.cerrado, self.terminado = cuelga, False, False
+
+    async def close(self):
+        if self.cuelga:
+            await asyncio.sleep(60)  # escucha SSE viva que no devuelve su conexión
+        self.cerrado = True
+
+    def terminate(self):
+        self.terminado = True
+
+
+async def test_cierre_acotado_cierra_normalmente():
+    from startup.hosted import cerrar_pool_con_limite
+
+    p = _PoolCierre(cuelga=False)
+    await cerrar_pool_con_limite(p, 1.0)
+    assert p.cerrado and not p.terminado
+
+
+async def test_cierre_acotado_termina_a_la_fuerza_si_close_cuelga():
+    from startup.hosted import cerrar_pool_con_limite
+
+    p = _PoolCierre(cuelga=True)
+    await asyncio.wait_for(cerrar_pool_con_limite(p, 0.1), 5)
+    assert p.terminado and not p.cerrado

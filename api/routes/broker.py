@@ -259,6 +259,9 @@ async def stream(request: Request, canal: str, agente: str):
     pool = request.app.state.pool
     broker_pool = request.app.state.broker_pool
     last_event_id = request.headers.get("last-event-id")
+    # Primero la capacidad, con el pool de escuchas: una avalancha de aperturas se
+    # rechaza con 503 sin gastar conexiones del pool principal de la wiki.
+    await _exigir_capacidad_de_escucha(broker_pool)
     with _http_errors():
         # Tras enviar las cabeceras ya no se puede cambiar el estado HTTP: los
         # errores previsibles se resuelven antes de abrir el flujo. La precomprobación
@@ -266,7 +269,6 @@ async def stream(request: Request, canal: str, agente: str):
         await channels.comprobar_miembro(pool, canal, agente)
         if last_event_id:
             uuid.UUID(last_event_id)  # ValueError -> 422
-    await _exigir_capacidad_de_escucha(broker_pool)
     return StreamingResponse(
         event_stream(
             broker_pool,

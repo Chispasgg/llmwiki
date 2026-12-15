@@ -1,3 +1,4 @@
+import math
 from typing import Annotated, Literal
 
 from pydantic import field_validator, model_validator
@@ -53,6 +54,11 @@ class Settings(BaseSettings):
         # para sus consultas; con MIN > MAX asyncpg rechazaría el pool.
         if self.BROKER_POOL_MAX_SIZE < 2:
             raise ValueError("BROKER_POOL_MAX_SIZE debe ser >= 2")
+        # 0 daría 503 con capacidad libre; inf/NaN quitarían el límite de espera.
+        for name in ("BROKER_STREAM_ACQUIRE_TIMEOUT", "BROKER_POOL_CLOSE_TIMEOUT"):
+            value = getattr(self, name)
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} debe ser finito y mayor que 0")
         if not 0 <= self.BROKER_POOL_MIN_SIZE <= self.BROKER_POOL_MAX_SIZE:
             raise ValueError(
                 "BROKER_POOL_MIN_SIZE debe estar entre 0 y BROKER_POOL_MAX_SIZE"
@@ -119,6 +125,8 @@ class Settings(BaseSettings):
     BROKER_POOL_MAX_SIZE: int = 20
     # Espera máxima (s) para conseguir conexión de escucha antes de responder 503.
     BROKER_STREAM_ACQUIRE_TIMEOUT: float = 2.0
+    # Espera máxima (s) al cerrar el pool de escuchas al apagar; pasada, se termina a la fuerza.
+    BROKER_POOL_CLOSE_TIMEOUT: float = 5.0
     # IPs/CIDR de proxies inversos de confianza (JSON o CSV). Solo si el peer TCP está
     # aquí se leen X-Forwarded-For para obtener el cliente real; vacío = nunca.
     # NoDecode: sin él pydantic-settings exige JSON en el entorno y rechaza CSV/vacío.
