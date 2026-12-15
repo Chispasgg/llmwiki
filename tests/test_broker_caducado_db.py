@@ -21,6 +21,8 @@ MIGRATION = (
     Path(__file__).parent.parent / "api" / "db" / "migrations" / "027_broker.sql"
 )
 
+MIGRATION_028 = MIGRATION.with_name("028_broker_kind_caducado.sql")
+
 
 @pytest.fixture
 async def pool():
@@ -36,6 +38,7 @@ async def pool():
         server_settings={"search_path": "broker_test_caducado,public"},
     )
     await p.execute(MIGRATION.read_text())
+    await p.execute(MIGRATION_028.read_text())
     yield p
     await p.close()
 
@@ -134,3 +137,42 @@ async def test_no_se_puede_enviar_como_sistema(pool):
     # 'sistema' no puede ser miembro, así que enviar como él falla por la regla de miembro.
     with pytest.raises(ValueError):
         await messages.enviar(pool, "proy", BROKER_SYSTEM_SENDER, "bob", "falso aviso")
+
+
+
+async def test_028_amplia_el_check_de_una_bd_con_027_antigua(pool):
+    # Simula una BD donde 027 se aplicó con el CHECK de 3 tipos (nombre real del
+    # constraint generado por Postgres) y comprueba que 028 lo amplía, dos veces.
+    nombre = await pool.fetchval(
+        "SELECT conname FROM pg_constraint WHERE conrelid = 'broker_messages'::regclass "
+        "AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%kind%'"
+    )
+    assert nombre == "broker_messages_kind_check"
+    await pool.execute(
+        f"ALTER TABLE broker_messages DROP CONSTRAINT {nombre};"
+        f"ALTER TABLE broker_messages ADD CONSTRAINT {nombre} "
+        "CHECK (kind IN ('mensaje','acuse','respuesta'))"
+    )
+    cid = await pool.fetchval(
+        "INSERT INTO broker_channels (name) VALUES ('c') RETURNING id"
+    )
+    insertar = (
+        "INSERT INTO broker_messages (channel_id, from_agent, to_agent, body, kind, "
+        "expires_at) VALUES ($1,'sistema','ana','x','caducado', now())"
+    )
+    with pytest.raises(asyncpg.CheckViolationError):
+        await pool.execute(insertar, cid)
+    await pool.execute(MIGRATION_028.read_text())
+    await pool.execute(MIGRATION_028.read_text())  # idempotente
+    await pool.execute(insertar, cid)
+
+
+@pytest.mark.parametrize("remitente", ["sistema", "SISTEMA"])
+async def test_enviar_y_responder_rechazan_remitente_sistema(pool, remitente):
+    await _canal(pool)
+    with pytest.raises(ValueError, match="reservado"):
+        await messages.enviar(pool, "proy", remitente, "bob", "x")
+    with pytest.raises(ValueError, match="reservado"):
+        await messages.responder(
+            pool, "proy", remitente, "bob", "00000000-0000-0000-0000-000000000001", "x"
+        )

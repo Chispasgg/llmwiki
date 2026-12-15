@@ -8,6 +8,7 @@ la tabla hasta que su destinatario lo acusa o caduca.
 import uuid
 
 from services.broker.channels import (
+    BROKER_SYSTEM_SENDER,
     CanalNoEncontrado,
     _validate_name,
     agentes_presentes,
@@ -33,6 +34,15 @@ def _validate_body(body: str | None, max_bytes: int) -> str:
     if len(body.encode("utf-8")) > max_bytes:
         raise ValueError(f"El cuerpo supera el máximo de {max_bytes} bytes")
     return body
+
+
+def _validate_remitente(value: str) -> str:
+    """Valida el emisor y rechaza el nombre reservado del sistema (defensa en
+    profundidad: `unirse` ya impide que un agente lo use)."""
+    value = _validate_name(value, "El emisor")
+    if value.strip().casefold() == BROKER_SYSTEM_SENDER.casefold():
+        raise ValueError(f"El remitente '{BROKER_SYSTEM_SENDER}' está reservado")
+    return value
 
 
 def _as_uuid(value, what: str) -> uuid.UUID:
@@ -75,7 +85,7 @@ async def enviar(
     pool, channel_name: str, from_agent: str, to_agent: str, body: str
 ) -> uuid.UUID:
     channel_name = _validate_name(channel_name, "El nombre del canal")
-    from_agent = _validate_name(from_agent, "El emisor")
+    from_agent = _validate_remitente(from_agent)
     to_agent = _validate_name(to_agent, "El destinatario")
     cfg = await get_settings(pool)
     _validate_body(body, cfg.max_body_bytes)
@@ -151,7 +161,7 @@ async def responder(
     """Respuesta al emisor original; no exige que el original siga vivo ni que
     el destinatario esté presente (persiste hasta que la acuse o caduque)."""
     channel_name = _validate_name(channel_name, "El nombre del canal")
-    from_agent = _validate_name(from_agent, "El emisor")
+    from_agent = _validate_remitente(from_agent)
     to_agent = _validate_name(to_agent, "El destinatario")
     in_reply_to = _as_uuid(in_reply_to, "in_reply_to")
     cfg = await get_settings(pool)
