@@ -77,3 +77,21 @@ def test_url_que_hace_fallar_el_parseo_no_filtra_el_valor(url):
         load_config({"ENJAMBRE_BROKER_URL": url})
     assert "clave-secreta" not in str(exc.value)
     assert exc.value.__cause__ is None and exc.value.__suppress_context__
+
+
+def test_claves_de_escucha_por_defecto_y_validadas():
+    c = load_config({})
+    assert (c.reconexion_segundos, c.stream_timeout) == (2.0, 90.0)
+    c = load_config(
+        {"ENJAMBRE_RECONEXION_SEGUNDOS": "0.5", "ENJAMBRE_STREAM_TIMEOUT": "30"}
+    )
+    assert (c.reconexion_segundos, c.stream_timeout) == (0.5, 30.0)
+
+
+@pytest.mark.parametrize(
+    "campo", ["ENJAMBRE_RECONEXION_SEGUNDOS", "ENJAMBRE_STREAM_TIMEOUT"]
+)
+@pytest.mark.parametrize("valor", ["0", "-1", "inf", "nan", "abc"])
+def test_claves_de_escucha_invalidas_nombran_el_campo(campo, valor):
+    with pytest.raises(ConfigError, match=campo):
+        load_config({campo: valor})

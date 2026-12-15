@@ -11,6 +11,12 @@ Claves:
   ENJAMBRE_CANAL         Canal por defecto de `unirse` cuando se llama sin canal. Opcional.
                          El resto de operaciones usan siempre el canal de la sesión.
   ENJAMBRE_HTTP_TIMEOUT  Timeout (s) de las peticiones HTTP al broker. Por defecto 10.
+  ENJAMBRE_RECONEXION_SEGUNDOS
+                         Espera (s) antes de reconectar el SSE de `escucha`. Por defecto 2.
+  ENJAMBRE_STREAM_TIMEOUT
+                         Segundos sin recibir NADA (ni latidos) tras los que `escucha`
+                         da la conexión por muerta y reconecta. Debe superar el latido
+                         del broker (20 s por defecto). Por defecto 90.
 """
 
 import math
@@ -23,6 +29,8 @@ ENTREGAS = ("canal", "escucha")
 _DEFAULT_BROKER_URL = "http://127.0.0.1:1502"
 _DEFAULT_ENTREGA = "escucha"
 _DEFAULT_HTTP_TIMEOUT = "10"
+_DEFAULT_RECONEXION = "2"
+_DEFAULT_STREAM_TIMEOUT = "90"
 
 
 class ConfigError(ValueError):
@@ -36,11 +44,24 @@ class PuenteConfig:
     entrega: str
     canal: str | None
     http_timeout: float
+    reconexion_segundos: float
+    stream_timeout: float
 
 
 def _vacio_a_none(valor: str | None) -> str | None:
     valor = (valor or "").strip()
     return valor or None
+
+
+def _segundos(env: Mapping[str, str], clave: str, defecto: str) -> float:
+    bruto = (env.get(clave) or defecto).strip()
+    try:
+        valor = float(bruto)
+    except ValueError:
+        raise ConfigError(f"{clave} no es un número: {bruto!r}") from None
+    if not (math.isfinite(valor) and valor > 0):
+        raise ConfigError(f"{clave} debe ser finito y mayor que 0")
+    return valor
 
 
 def load_config(env: Mapping[str, str]) -> PuenteConfig:
@@ -64,13 +85,9 @@ def load_config(env: Mapping[str, str]) -> PuenteConfig:
             f"ENJAMBRE_ENTREGA debe ser uno de {', '.join(ENTREGAS)}: {entrega!r}"
         )
 
-    bruto = (env.get("ENJAMBRE_HTTP_TIMEOUT") or _DEFAULT_HTTP_TIMEOUT).strip()
-    try:
-        timeout = float(bruto)
-    except ValueError:
-        raise ConfigError(f"ENJAMBRE_HTTP_TIMEOUT no es un número: {bruto!r}") from None
-    if not (math.isfinite(timeout) and timeout > 0):
-        raise ConfigError("ENJAMBRE_HTTP_TIMEOUT debe ser finito y mayor que 0")
+    timeout = _segundos(env, "ENJAMBRE_HTTP_TIMEOUT", _DEFAULT_HTTP_TIMEOUT)
+    reconexion = _segundos(env, "ENJAMBRE_RECONEXION_SEGUNDOS", _DEFAULT_RECONEXION)
+    stream_timeout = _segundos(env, "ENJAMBRE_STREAM_TIMEOUT", _DEFAULT_STREAM_TIMEOUT)
 
     return PuenteConfig(
         broker_url=broker_url.rstrip("/"),
@@ -78,4 +95,6 @@ def load_config(env: Mapping[str, str]) -> PuenteConfig:
         entrega=entrega,
         canal=_vacio_a_none(env.get("ENJAMBRE_CANAL")),
         http_timeout=timeout,
+        reconexion_segundos=reconexion,
+        stream_timeout=stream_timeout,
     )
