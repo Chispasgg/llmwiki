@@ -125,3 +125,11 @@ def test_urls_estructuralmente_invalidas_fallan_al_arrancar(url):
 def test_urls_validas_aunque_el_host_no_exista(url):
     # Un host inexistente o caído es transitorio (se reintenta), no estructural.
     assert load_config({"ENJAMBRE_BROKER_URL": url}).broker_url.startswith("http")
+
+
+def test_ventana_ids_por_defecto_y_validada():
+    assert load_config({}).ventana_ids == 1024
+    assert load_config({"ENJAMBRE_CANAL_VENTANA_IDS": "16"}).ventana_ids == 16
+    for malo in ("0", "-3", "abc", "1.5"):
+        with pytest.raises(ConfigError, match="ENJAMBRE_CANAL_VENTANA_IDS"):
+            load_config({"ENJAMBRE_CANAL_VENTANA_IDS": malo})

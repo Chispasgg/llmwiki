@@ -14,8 +14,9 @@ así que se usa el `Notification` genérico del SDK sin definir tipos propios.
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable
-from contextlib import aclosing, suppress
+from contextlib import aclosing
 from typing import Any
 
 import httpx
@@ -73,6 +74,32 @@ def crear_emisor(ctx) -> Emisor:
     return emitir
 
 
+class _Recientes:
+    """Últimos N ids vistos (FIFO): memoria acotada en sesiones de horas.
+
+    La cota es segura porque la entrega es al-menos-una-vez solo respecto a los
+    mensajes pendientes en el momento de reconectar (pocos y recientes): un id tan
+    antiguo como para haber salido de la ventana ya no puede volver a llegar.
+    """
+
+    def __init__(self, capacidad: int):
+        self._orden: deque[str] = deque(maxlen=capacidad)
+        self._vistos: set[str] = set()
+
+    def __len__(self) -> int:
+        return len(self._vistos)
+
+    def ya_visto(self, id_: str) -> bool:
+        """True si el id está en la ventana; si no, lo registra y devuelve False."""
+        if id_ in self._vistos:
+            return True
+        if len(self._orden) == self._orden.maxlen:
+            self._vistos.discard(self._orden[0])  # el deque expulsará el más antiguo
+        self._orden.append(id_)
+        self._vistos.add(id_)
+        return False
+
+
 class EntregaCanal:
     """Tarea de fondo que reenvía los mensajes del broker como notificaciones."""
 
@@ -81,9 +108,11 @@ class EntregaCanal:
         client: httpx.AsyncClient,
         espera_reconexion: float,
         stream_timeout: float,
+        ventana_ids: int = 1024,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self._client = client
+        self._ventana_ids = ventana_ids
         self._espera = espera_reconexion
         self._stream_timeout = stream_timeout
         self._sleep = sleep
@@ -103,11 +132,16 @@ class EntregaCanal:
         if tarea is None:
             return
         tarea.cancel()
-        with suppress(asyncio.CancelledError):
+        try:
             await tarea
+        except asyncio.CancelledError:
+            # Lo esperado es que la tarea interna acabe cancelada. Si, en cambio, nos
+            # cancelan a NOSOTROS mientras esperamos, la cancelación debe propagarse.
+            if asyncio.current_task().cancelling():
+                raise
 
     async def _bucle(self, canal: str, agente: str, emitir: Emisor) -> None:
-        entregados: set[str] = set()  # entrega al-menos-una-vez: se deduplica por id
+        entregados = _Recientes(self._ventana_ids)  # al-menos-una-vez: dedup por id
         try:
             async with aclosing(
                 mensajes(
@@ -121,10 +155,8 @@ class EntregaCanal:
             ) as flujo:
                 async for evento in flujo:
                     id_ = evento.get("id")
-                    if id_:
-                        if id_ in entregados:
-                            continue
-                        entregados.add(id_)
+                    if id_ and entregados.ya_visto(id_):
+                        continue
                     await emitir(evento_a_params(evento, canal))
         except EscuchaError as e:
             # stdout es el protocolo MCP: el diagnóstico va a stderr (logging).

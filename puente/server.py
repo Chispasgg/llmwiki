@@ -94,6 +94,12 @@ def build_server(
             if sesion.canal == destino:
                 # Ya estás en este canal: llamar de nuevo al broker te vería presente y
                 # te asignaría otro nombre (`ana-2`), cambiando tu identidad.
+                if modo_canal and ctx is not None and not entrega.activa:
+                    # La tarea de fondo murió (canal borrado, fallo al emitir): sin esto
+                    # el agente dejaría de recibir en silencio aunque siga «unido».
+                    await entrega.iniciar(
+                        sesion.canal, sesion.nombre, crear_emisor(ctx)
+                    )
                 return {"canal": sesion.canal, "nombre_asignado": sesion.nombre}
             # strip ANTES de la precedencia: un nombre de solo espacios cuenta como ausente.
             elegido = (nombre or "").strip() or config.nombre
@@ -182,7 +188,10 @@ async def _ejecutar(config: PuenteConfig) -> None:
     try:
         if config.entrega == "canal":
             entrega = EntregaCanal(
-                http, config.reconexion_segundos, config.stream_timeout
+                http,
+                config.reconexion_segundos,
+                config.stream_timeout,
+                config.ventana_ids,
             )
             await ejecutar_canal(build_server(config, broker, entrega), config)
         else:

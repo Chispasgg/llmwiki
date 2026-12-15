@@ -420,3 +420,129 @@ async def test_en_modo_escucha_unirse_funciona_sin_entrega():
     )
     contenido = await srv.call_tool("unirse", {"canal": "proy"})
     assert json.loads(contenido[0].text) == {"canal": "proy", "nombre_asignado": "bob"}
+
+
+# ── Robustez de la tarea de larga duración ───────────────────────────────────
+
+
+class EntregaFalsa:
+    """Doble de EntregaCanal: registra las llamadas y permite simular que murió."""
+
+    def __init__(self):
+        self.activa = False
+        self.llamadas = []
+
+    async def iniciar(self, canal, agente, emitir):
+        self.llamadas.append((canal, agente))
+        self.activa = True
+
+    async def detener(self):
+        self.activa = False
+
+
+def _servidor_canal(entrega):
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"nombre_asignado": "bob"})
+        ),
+        base_url="http://b",
+    )
+    config = load_config({"ENJAMBRE_ENTREGA": "canal", "ENJAMBRE_NOMBRE": "bob"})
+    return build_server(config, BrokerClient("http://b", 5, http), entrega)
+
+
+async def _unirse(srv):
+    contenido = await srv.call_tool("unirse", {"canal": "proy"})
+    return json.loads(contenido[0].text)
+
+
+async def test_reunirse_con_la_tarea_viva_no_la_reinicia():
+    entrega = EntregaFalsa()
+    srv = _servidor_canal(entrega)
+    await _unirse(srv)
+    assert await _unirse(srv) == {"canal": "proy", "nombre_asignado": "bob"}
+    assert entrega.llamadas == [("proy", "bob")]
+
+
+async def test_reunirse_con_la_tarea_muerta_la_reinicia_con_la_misma_identidad():
+    entrega = EntregaFalsa()
+    srv = _servidor_canal(entrega)
+    await _unirse(srv)
+    entrega.activa = False  # murió: canal borrado en el broker, fallo al emitir...
+    r = await _unirse(srv)
+    assert r == {"canal": "proy", "nombre_asignado": "bob"}  # misma identidad
+    assert entrega.llamadas == [("proy", "bob"), ("proy", "bob")]
+    assert entrega.activa
+
+
+async def test_reunirse_con_tarea_muerta_real_se_reanuda_la_entrega():
+    # Con la EntregaCanal de verdad: 403 -> la tarea muere; re-unirse la relanza.
+    b = Broker(httpx.Response(403, json={"detail": "x"}), sse(evento(msg(ID1))))
+    entrega = _entrega(b)
+    srv = _servidor_canal(entrega)
+    await _unirse(srv)
+    await _esperar(lambda: not entrega.activa)
+    await _unirse(srv)
+    await _esperar(lambda: len(b.peticiones) >= 2)
+    await entrega.detener()
+
+
+async def test_ventana_de_ids_acotada_olvida_solo_los_mas_antiguos():
+    ids = [f"id-{i}" for i in range(1, 6)]
+    # ventana 3: tras 1..5 solo recuerda 3,4,5; 5 repetido se suprime, 1 vuelve a pasar.
+    secuencia = [*ids, "id-5", "id-1"]
+    b = Broker(sse(*[evento(msg(i)) for i in secuencia]))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(b), base_url="http://b")
+    entrega = EntregaCanal(http, 0.0, 5.0, ventana_ids=3)
+    recibidos = []
+
+    async def emitir(params):
+        recibidos.append(params["meta"]["id"])
+
+    await entrega.iniciar("proy", "bob", emitir)
+    await _esperar(lambda: len(recibidos) == 6)
+    await asyncio.sleep(0.05)
+    await entrega.detener()
+    assert recibidos == [*ids, "id-1"]
+
+
+def test_recientes_no_crece_sin_limite():
+    from canal import _Recientes
+
+    r = _Recientes(4)
+    for i in range(1000):
+        assert r.ya_visto(f"id-{i}") is False
+        assert len(r) <= 4 and len(r._orden) <= 4
+    assert r.ya_visto("id-999") and r.ya_visto("id-996")  # los 4 últimos
+    assert r.ya_visto("id-995") is False  # fuera de la ventana
+
+
+async def test_detener_propaga_la_cancelacion_externa():
+    entrega = _entrega(Broker())
+
+    async def terco():
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.2)  # tarda en morir: `detener` queda esperando
+            raise
+
+    entrega._tarea = asyncio.create_task(terco())
+    await asyncio.sleep(0)
+    esperando = asyncio.create_task(entrega.detener())
+    await asyncio.sleep(0.05)
+    esperando.cancel()  # cancelan a quien llama a `detener` (salir/unirse)
+    with pytest.raises(asyncio.CancelledError):
+        await esperando
+    assert not entrega.activa
+
+
+async def test_detener_normal_no_propaga_la_cancelacion_de_la_tarea_interna():
+    entrega = _entrega(Broker())
+
+    async def emitir(params):
+        pass
+
+    await entrega.iniciar("proy", "bob", emitir)
+    await entrega.detener()  # la tarea acaba cancelada y eso NO se propaga
+    assert not entrega.activa

@@ -13,6 +13,10 @@ Claves:
   ENJAMBRE_HTTP_TIMEOUT  Timeout (s) de las peticiones HTTP al broker. Por defecto 10.
   ENJAMBRE_RECONEXION_SEGUNDOS
                          Espera (s) antes de reconectar el SSE de `escucha`. Por defecto 2.
+  ENJAMBRE_CANAL_VENTANA_IDS
+                         Ids recientes que recuerda el modo `canal` para no entregar dos
+                         veces un mensaje repetido tras una reconexión. Entero >= 1.
+                         Por defecto 1024.
   ENJAMBRE_STREAM_TIMEOUT
                          Segundos sin recibir NADA (ni latidos) tras los que `escucha`
                          da la conexión por muerta y reconecta. Debe superar el latido
@@ -31,6 +35,7 @@ _DEFAULT_ENTREGA = "escucha"
 _DEFAULT_HTTP_TIMEOUT = "10"
 _DEFAULT_RECONEXION = "2"
 _DEFAULT_STREAM_TIMEOUT = "90"
+_DEFAULT_VENTANA_IDS = "1024"
 
 
 class ConfigError(ValueError):
@@ -46,6 +51,7 @@ class PuenteConfig:
     http_timeout: float
     reconexion_segundos: float
     stream_timeout: float
+    ventana_ids: int
 
 
 def _vacio_a_none(valor: str | None) -> str | None:
@@ -61,6 +67,17 @@ def _segundos(env: Mapping[str, str], clave: str, defecto: str) -> float:
         raise ConfigError(f"{clave} no es un número: {bruto!r}") from None
     if not (math.isfinite(valor) and valor > 0):
         raise ConfigError(f"{clave} debe ser finito y mayor que 0")
+    return valor
+
+
+def _entero_positivo(env: Mapping[str, str], clave: str, defecto: str) -> int:
+    bruto = (env.get(clave) or defecto).strip()
+    try:
+        valor = int(bruto)
+    except ValueError:
+        raise ConfigError(f"{clave} no es un entero: {bruto!r}") from None
+    if valor < 1:
+        raise ConfigError(f"{clave} debe ser un entero mayor o igual que 1")
     return valor
 
 
@@ -104,4 +121,7 @@ def load_config(env: Mapping[str, str]) -> PuenteConfig:
         http_timeout=timeout,
         reconexion_segundos=reconexion,
         stream_timeout=stream_timeout,
+        ventana_ids=_entero_positivo(
+            env, "ENJAMBRE_CANAL_VENTANA_IDS", _DEFAULT_VENTANA_IDS
+        ),
     )
