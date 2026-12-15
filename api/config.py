@@ -81,6 +81,15 @@ class Settings(BaseSettings):
         10.0  # seconds; timeout for live model-list requests
     )
 
+    # Broker de mensajería entre agentes. Los cinco primeros son los defaults de
+    # broker_settings (valor efectivo editable en caliente); el último es solo de arranque.
+    BROKER_MSG_EXPIRY_SECONDS: int = 21600  # caducidad de un mensaje sin acusar (6 h)
+    BROKER_CHANNEL_CLEANUP_SECONDS: int = 86400  # canal sin presentes (24 h)
+    BROKER_PRESENCE_TIMEOUT_SECONDS: int = 900  # sin escuchar => ausente (15 min)
+    BROKER_HEARTBEAT_SECONDS: int = 20  # periodo del latido SSE
+    BROKER_MAX_BODY_BYTES: int = 65536  # tamaño máximo del cuerpo de un mensaje (64 KB)
+    BROKER_SWEEP_INTERVAL_SECONDS: int = 60  # periodo del barrido de caducidad/limpieza
+
     # Proveedor de generación de chat (vacío = chat deshabilitado).
     # Valores esperados: "" | "ollama" | "openai"
     CHAT_PROVIDER: str = ""
