@@ -17,6 +17,7 @@ from services.broker.settings import get_settings
 KIND_MENSAJE = "mensaje"
 KIND_ACUSE = "acuse"
 KIND_RESPUESTA = "respuesta"
+KIND_CADUCADO = "caducado"
 
 # Cuerpo estándar del acuse automático (contenido de protocolo, no configuración).
 ACUSE_BODY = "leído"

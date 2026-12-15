@@ -11,6 +11,11 @@ from services.broker.settings import get_settings
 # Límite de longitud de nombres de canal/agente (validación de entrada, no negocio).
 MAX_NAME_LENGTH = 128
 
+# Remitente de los avisos del propio broker. Reservado: ningún agente puede unirse con
+# este nombre, así nadie puede suplantar un aviso de sistema. Vive aquí (no en
+# messages.py) porque `messages` importa `channels` y evita un ciclo.
+BROKER_SYSTEM_SENDER = "sistema"
+
 # Intentos máximos de asignar nombre en `unirse` si otro agente resulta presente.
 MAX_JOIN_ATTEMPTS = 5
 
@@ -105,6 +110,8 @@ async def unirse(pool, channel_name: str, nombre: str | None) -> str:
     """Une un agente al canal y devuelve el nombre efectivo (con sufijo si hubo colisión)."""
     channel_name = _validate_name(channel_name, "El nombre del canal")
     nombre = _validate_name(nombre, "El nombre del agente")
+    if nombre.strip().casefold() == BROKER_SYSTEM_SENDER.casefold():
+        raise ValueError(f"El nombre de agente '{BROKER_SYSTEM_SENDER}' está reservado")
     timeout = (await get_settings(pool)).presence_timeout_seconds
 
     async with pool.acquire() as conn:

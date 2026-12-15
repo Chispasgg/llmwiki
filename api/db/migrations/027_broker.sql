@@ -48,9 +48,10 @@ CREATE TABLE IF NOT EXISTS broker_messages (
     body        text NOT NULL,
 
     -- mensaje → enviado por un agente; acuse → confirmación de lectura;
-    -- respuesta → contestación del destinatario al emisor.
+    -- respuesta → contestación del destinatario al emisor;
+    -- caducado → aviso del sistema al emisor de un mensaje que caducó sin acusar.
     kind        text NOT NULL DEFAULT 'mensaje'
-                    CHECK (kind IN ('mensaje','acuse','respuesta')),
+                    CHECK (kind IN ('mensaje','acuse','respuesta','caducado')),
 
     -- Id del mensaje original (sin FK: el original se borra al acusarlo).
     in_reply_to uuid,

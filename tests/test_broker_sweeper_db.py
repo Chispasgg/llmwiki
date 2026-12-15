@@ -89,7 +89,7 @@ async def test_mensajes_caducados_se_borran_y_los_vivos_no(pool):
     )
     res = await barrer(pool)
     assert res["mensajes_caducados"] == 2
-    ids = {r["id"] for r in await pool.fetch("SELECT id FROM broker_messages")}
+    ids = {r["id"] for r in await pool.fetch("SELECT id FROM broker_messages WHERE kind = 'mensaje'")}
     assert ids == {vivo}
 
 
@@ -111,7 +111,7 @@ async def test_canal_abandonado_se_borra_con_agentes_y_mensajes(pool):
     await _envejecer_canal(pool, "viejo", "3 days")  # bob expirado, ana salida
     await _canal(pool, "otro", agentes=("zoe",))
     res = await barrer(pool)
-    assert res == {"mensajes_caducados": 0, "canales_eliminados": 1}
+    assert res == {"mensajes_caducados": 0, "avisos_generados": 0, "canales_eliminados": 1}
     assert not await _existe(pool, "viejo") and await _existe(pool, "otro")
     assert await pool.fetchval("SELECT count(*) FROM broker_messages") == 0
     assert (
@@ -166,7 +166,11 @@ async def test_cleanup_se_lee_de_settings_en_caliente(pool):
 
 async def test_barrido_idempotente_y_contadores_cero(pool):
     await _canal(pool, "proy")
-    assert await barrer(pool) == {"mensajes_caducados": 0, "canales_eliminados": 0}
+    assert await barrer(pool) == {
+        "mensajes_caducados": 0,
+        "avisos_generados": 0,
+        "canales_eliminados": 0,
+    }
 
 
 async def test_no_borra_canal_que_una_union_tiene_bloqueado(pool):
@@ -227,7 +231,7 @@ async def test_caducidad_en_el_limite_exacto(pool):
         async with conn.transaction():
             res = await _barrer_en(conn, cfg, ahora)
     assert res["mensajes_caducados"] == 2
-    vivos = {r["id"] for r in await pool.fetch("SELECT id FROM broker_messages")}
+    vivos = {r["id"] for r in await pool.fetch("SELECT id FROM broker_messages WHERE kind = 'mensaje'")}
     assert vivos == {ids["despues"]}
 
 

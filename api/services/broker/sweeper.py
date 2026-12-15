@@ -3,9 +3,35 @@
 import asyncio
 import logging
 
+from services.broker.channels import BROKER_SYSTEM_SENDER
+from services.broker.messages import KIND_CADUCADO, KIND_MENSAJE
 from services.broker.settings import get_settings
 
 logger = logging.getLogger(__name__)
+
+
+AVISO_CADUCADO_BODY = "mensaje caducado sin leer"
+
+# Borra los caducados y, solo por cada 'mensaje' (nunca por acuse/respuesta/caducado,
+# para evitar cascadas), avisa al emisor en la misma sentencia y transacción.
+# $1 = ahora, $2 = vida del aviso (s), $3 = remitente, $4 = cuerpo, $5 = kind del
+# aviso, $6 = kind que genera aviso.
+_CADUCAR_SQL = """
+    WITH borrados AS (
+        DELETE FROM broker_messages WHERE expires_at <= $1
+        RETURNING id, channel_id, from_agent, kind
+    ),
+    avisos AS (
+        INSERT INTO broker_messages
+            (channel_id, from_agent, to_agent, body, kind, in_reply_to, expires_at)
+        SELECT channel_id, $3, from_agent, $4, $5, id,
+               $1 + ($2::int * interval '1 second')
+        FROM borrados WHERE kind = $6
+        RETURNING 1
+    )
+    SELECT (SELECT count(*) FROM borrados) AS caducados,
+           (SELECT count(*) FROM avisos) AS avisos
+"""
 
 
 def _rows(status: str) -> int:
@@ -44,8 +70,14 @@ async def barrer(pool) -> dict:
 
 async def _barrer_en(conn, cfg, ahora) -> dict:
     """Cuerpo del barrido; `conn` ya está dentro de una transacción."""
-    caducados = _rows(
-        await conn.execute("DELETE FROM broker_messages WHERE expires_at <= $1", ahora)
+    cad = await conn.fetchrow(
+        _CADUCAR_SQL,
+        ahora,
+        cfg.msg_expiry_seconds,
+        BROKER_SYSTEM_SENDER,
+        AVISO_CADUCADO_BODY,
+        KIND_CADUCADO,
+        KIND_MENSAJE,
     )
     # Se bloquean los canales candidatos (los que una unión está tocando se saltan) y
     # TAMBIÉN sus agentes: el registro y el refresco de escucha del stream solo
@@ -76,7 +108,11 @@ async def _barrer_en(conn, cfg, ahora) -> dict:
             ids,
         )
     )
-    return {"mensajes_caducados": caducados, "canales_eliminados": eliminados}
+    return {
+        "mensajes_caducados": cad["caducados"],
+        "avisos_generados": cad["avisos"],
+        "canales_eliminados": eliminados,
+    }
 
 
 async def sweep_loop(pool, interval_seconds: int) -> None:
