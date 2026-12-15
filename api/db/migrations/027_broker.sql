@@ -1,0 +1,91 @@
+-- Migration 027: tablas del broker de mensajería entre agentes (ENJAMBRE).
+-- Modo hosted únicamente. Sin BEGIN/COMMIT (el runner envuelve en transacción).
+-- Puramente aditiva: solo CREATE ... IF NOT EXISTS e INSERT ... ON CONFLICT.
+-- No toca ninguna tabla existente (se aplica sobre la BD de producción).
+--
+-- Crea cuatro tablas:
+--   broker_channels  — canal de mensajería (uno por proyecto)
+--   broker_agents    — agentes unidos a un canal y su presencia
+--   broker_messages  — mensajes dirigidos, acuses y respuestas
+--   broker_settings  — configuración singleton editable en caliente
+
+-- ── broker_channels ─────────────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS broker_channels (
+    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    name       text NOT NULL UNIQUE,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ── broker_agents ───────────────────────────────────────────────────────────
+-- Un agente pertenece a un canal; el nombre es único dentro del canal.
+-- Presente = left_at IS NULL y last_listen_at dentro de presence_timeout_seconds.
+CREATE TABLE IF NOT EXISTS broker_agents (
+    id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    channel_id     uuid NOT NULL REFERENCES broker_channels(id) ON DELETE CASCADE,
+    name           text NOT NULL,
+    joined_at      timestamptz NOT NULL DEFAULT now(),
+
+    -- Última vez que el agente abrió/mantuvo su escucha SSE.
+    last_listen_at timestamptz,
+
+    -- NULL mientras el agente sigue en el canal.
+    left_at        timestamptz,
+
+    -- Token de la escucha activa: una nueva escucha lo sustituye y cierra la anterior.
+    listen_token   uuid,
+
+    CONSTRAINT uq_broker_agents_channel_name UNIQUE (channel_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_broker_agents_channel
+    ON broker_agents (channel_id);
+
+-- ── broker_messages ─────────────────────────────────────────────────────────
+-- from_agent/to_agent son nombres (texto) dentro del canal, no FKs: el mensaje
+-- debe sobrevivir a que el agente salga hasta su acuse o caducidad.
+CREATE TABLE IF NOT EXISTS broker_messages (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    channel_id  uuid NOT NULL REFERENCES broker_channels(id) ON DELETE CASCADE,
+    from_agent  text NOT NULL,
+    to_agent    text NOT NULL,
+    body        text NOT NULL,
+
+    -- mensaje → enviado por un agente; acuse → confirmación de lectura;
+    -- respuesta → contestación del destinatario al emisor.
+    kind        text NOT NULL DEFAULT 'mensaje'
+                    CHECK (kind IN ('mensaje','acuse','respuesta')),
+
+    -- Id del mensaje original (sin FK: el original se borra al acusarlo).
+    in_reply_to uuid,
+
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    expires_at  timestamptz NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_broker_messages_to_agent
+    ON broker_messages (to_agent);
+CREATE INDEX IF NOT EXISTS idx_broker_messages_channel
+    ON broker_messages (channel_id);
+-- Para el barrido de caducidad.
+CREATE INDEX IF NOT EXISTS idx_broker_messages_expires_at
+    ON broker_messages (expires_at);
+
+-- ── broker_settings ─────────────────────────────────────────────────────────
+-- Tabla singleton (id int PK CHECK (id = 1) fuerza una sola fila).
+-- Valores efectivos en caliente; los defaults reflejan BROKER_* de config.py.
+CREATE TABLE IF NOT EXISTS broker_settings (
+    id                       int PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    msg_expiry_seconds       int NOT NULL,
+    channel_cleanup_seconds  int NOT NULL,
+    presence_timeout_seconds int NOT NULL,
+    heartbeat_seconds        int NOT NULL,
+    max_body_bytes           int NOT NULL,
+    updated_at               timestamptz NOT NULL DEFAULT now()
+);
+
+-- Fila semilla (6 h, 24 h, 15 min, 20 s, 64 KB).
+INSERT INTO broker_settings (
+    id, msg_expiry_seconds, channel_cleanup_seconds,
+    presence_timeout_seconds, heartbeat_seconds, max_body_bytes
+) VALUES (1, 21600, 86400, 900, 20, 65536)
+ON CONFLICT (id) DO NOTHING;
