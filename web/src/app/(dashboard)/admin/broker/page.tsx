@@ -8,7 +8,8 @@ import type { BrokerSettings } from '@/lib/types'
 const field =
   'w-full rounded-md border border-input bg-background px-3 py-2 text-sm'
 
-const HTTP_UNPROCESSABLE = 422
+// Mensaje exacto de apiFetch cuando el 422 trae un detail no textual (validación estructurada).
+const API_ERROR_422 = 'API error: 422'
 
 const FIELDS: { key: keyof BrokerSettings; label: string; help: string }[] = [
   {
@@ -72,7 +73,7 @@ export default function AdminBrokerPage() {
     for (const { key, label } of FIELDS) {
       const raw = form[key].trim()
       const n = Number(raw)
-      if (raw === '' || !Number.isInteger(n)) {
+      if (raw === '' || !Number.isSafeInteger(n)) {
         setSaveError(`«${label}» debe ser un número entero.`)
         return
       }
@@ -96,8 +97,7 @@ export default function AdminBrokerPage() {
       toast.success('Ajustes del broker guardados')
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error al guardar'
-      // Un 422 con detalle estructurado llega como "API error: 422".
-      const friendly = msg.includes(String(HTTP_UNPROCESSABLE))
+            const friendly = msg === API_ERROR_422
         ? 'Valor fuera de rango o inválido. Revisa los campos.'
         : msg
       setSaveError(friendly)
