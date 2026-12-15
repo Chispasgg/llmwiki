@@ -53,3 +53,13 @@ async def test_campos_desconocidos_se_ignoran():
 
 async def test_lineas_en_blanco_sueltas_no_generan_eventos():
     assert await _eventos("", "", "") == []
+
+
+async def test_data_vacio_no_es_un_mensaje():
+    assert await _eventos("data:", "") == []
+    assert await _eventos("data: ", "") == []
+    assert await _eventos("data:", "data:", "") == [EventoSSE(None, "\n")]
+
+
+async def test_data_vacio_con_id_solo_aporta_el_id():
+    assert await _eventos("id: 5", "data:", "") == [EventoSSE("5", None)]

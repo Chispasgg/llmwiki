@@ -29,8 +29,10 @@ async def eventos_sse(lineas: AsyncIterator[str]) -> AsyncIterator[EventoSSE]:
     async for linea in lineas:
         linea = linea.rstrip("\r")
         if linea == "":
-            if id_ is not None or datos:
-                yield EventoSSE(id_, "\n".join(datos) if datos else None)
+            # `data:` vacío no es un mensaje: equivale a no tener datos.
+            texto = "\n".join(datos) or None
+            if id_ is not None or texto is not None:
+                yield EventoSSE(id_, texto)
             id_, datos = None, []
         elif linea.startswith(":"):
             continue  # comentario / latido

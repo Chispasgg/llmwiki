@@ -102,8 +102,10 @@ async def esperar_mensaje(
                         datos = None
                     # Un `data:` que no es el JSON esperado se entrega tal cual.
                     return datos if isinstance(datos, dict) else {"body": evento.data}
-        except httpx.TransportError:
-            pass  # caída transitoria (incluye timeouts): se reconecta
+        except (httpx.TransportError, httpx.DecodingError, UnicodeDecodeError):
+            # Caída transitoria (red, timeouts) o flujo ilegible (Content-Encoding
+            # corrupto, bytes no UTF-8): se reconecta, sin traceback.
+            pass
         await sleep(espera_reconexion)
 
 

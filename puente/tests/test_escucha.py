@@ -153,6 +153,45 @@ async def test_un_5xx_con_cuerpo_de_evento_no_se_entrega():
     assert (await _esperar(b))["body"] == "el bueno"
 
 
+class _FlujoCorrupto(httpx.AsyncByteStream):
+    def __init__(self, error):
+        self.error = error
+
+    async def __aiter__(self):
+        yield b": hb\n\n"
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.DecodingError("Content-Encoding corrupto"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "byte inválido"),
+    ],
+)
+async def test_flujo_ilegible_se_reintenta_en_silencio(error, capsys):
+    reloj = Reloj()
+    corrupto = httpx.Response(200, stream=_FlujoCorrupto(error))
+    b = Broker(corrupto, sse(evento()))
+    assert await _esperar(b, reloj) == MSG
+    assert reloj.esperas == [2.0]
+    salida = capsys.readouterr()
+    assert salida.out == "" and salida.err == ""
+
+
+async def test_comando_con_flujo_ilegible_no_saca_traceback(capsys):
+    corrupto = httpx.Response(200, stream=_FlujoCorrupto(httpx.DecodingError("x")))
+    b = Broker(corrupto, sse(evento()))
+    assert await _cmd(b) == 0
+    salida = capsys.readouterr()
+    assert salida.out.startswith("[enjambre]") and salida.err == ""
+
+
+async def test_data_vacio_no_despierta_al_agente():
+    b = Broker(sse(b"id: 3\ndata:\n\n", b"data: \n\n", evento()))
+    assert await _esperar(b) == MSG  # los `data:` vacíos se ignoran
+
+
 async def test_timeout_de_lectura_se_reintenta():
     b = Broker(httpx.ReadTimeout("sin datos"), sse(evento()))
     assert await _esperar(b) == MSG
@@ -274,3 +313,19 @@ async def test_argumento_desconocido_sale_por_argparse(capsys):
         await _cmd(Broker(), argv=("--nada",))
     assert e.value.code == 2
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("url", ["localhost:1503", "127.0.0.1:1502", "http://:80"])
+async def test_url_del_broker_mal_formada_falla_al_arrancar_sin_reintentar(capsys, url):
+    b = Broker()
+    assert await _cmd(b, env={"ENJAMBRE_BROKER_URL": url}) == 2
+    salida = capsys.readouterr()
+    assert salida.out == "" and "ENJAMBRE_BROKER_URL" in salida.err
+    assert b.peticiones == []  # ni un intento: no hay bucle silencioso
+
+
+async def test_host_caido_con_url_valida_sigue_reintentando():
+    reloj = Reloj()
+    b = Broker(httpx.ConnectError("caído"), httpx.ConnectError("caído"), sse(evento()))
+    assert await _esperar(b, reloj) == MSG
+    assert len(reloj.esperas) == 2

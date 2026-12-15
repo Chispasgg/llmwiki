@@ -69,7 +69,14 @@ def load_config(env: Mapping[str, str]) -> PuenteConfig:
     broker_url = (env.get("ENJAMBRE_BROKER_URL") or _DEFAULT_BROKER_URL).strip()
     try:
         partes = urlsplit(broker_url)
-        valida = partes.scheme in ("http", "https") and bool(partes.netloc)
+        # Con host de verdad (`localhost:1503` se parsea con esquema `localhost` y sin
+        # netloc; `http://:80` tiene netloc pero no host) y puerto numérico: una URL
+        # estructuralmente inválida debe fallar al arrancar, no reintentarse sin fin.
+        valida = (
+            partes.scheme in ("http", "https")
+            and bool(partes.hostname)
+            and partes.port != 0
+        )
     except ValueError:  # su mensaje puede incluir el netloc (con credenciales)
         valida = False
     if not valida:

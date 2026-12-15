@@ -95,3 +95,33 @@ def test_claves_de_escucha_por_defecto_y_validadas():
 def test_claves_de_escucha_invalidas_nombran_el_campo(campo, valor):
     with pytest.raises(ConfigError, match=campo):
         load_config({campo: valor})
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "localhost:1503",
+        "127.0.0.1:1502",
+        "http://:80",
+        "http://host:abc",
+        "http://host:0",
+        "//host",
+    ],
+)
+def test_urls_estructuralmente_invalidas_fallan_al_arrancar(url):
+    with pytest.raises(ConfigError, match="ENJAMBRE_BROKER_URL"):
+        load_config({"ENJAMBRE_BROKER_URL": url})
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:1502",
+        "https://broker.lan",
+        "http://[::1]:8000",
+        "http://host.invalido.lan:1502/",
+    ],
+)
+def test_urls_validas_aunque_el_host_no_exista(url):
+    # Un host inexistente o caído es transitorio (se reintenta), no estructural.
+    assert load_config({"ENJAMBRE_BROKER_URL": url}).broker_url.startswith("http")
