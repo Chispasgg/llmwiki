@@ -1,0 +1,56 @@
+import pytest
+from config import ConfigError, load_config
+
+
+def test_valores_por_defecto():
+    c = load_config({})
+    assert c.broker_url == "http://127.0.0.1:1502"
+    assert c.nombre is None and c.canal is None
+    assert c.entrega == "escucha"
+    assert c.http_timeout == 10.0
+
+
+def test_lee_el_entorno():
+    c = load_config(
+        {
+            "ENJAMBRE_BROKER_URL": "https://broker.lan:8443/",
+            "ENJAMBRE_NOMBRE": " ana ",
+            "ENJAMBRE_ENTREGA": "canal",
+            "ENJAMBRE_CANAL": "proy",
+            "ENJAMBRE_HTTP_TIMEOUT": "2.5",
+        }
+    )
+    assert c.broker_url == "https://broker.lan:8443"  # sin barra final
+    assert (c.nombre, c.entrega, c.canal, c.http_timeout) == (
+        "ana",
+        "canal",
+        "proy",
+        2.5,
+    )
+
+
+def test_vacios_cuentan_como_no_definidos():
+    c = load_config(
+        {"ENJAMBRE_NOMBRE": "  ", "ENJAMBRE_CANAL": "", "ENJAMBRE_BROKER_URL": ""}
+    )
+    assert c.nombre is None and c.canal is None
+    assert c.broker_url == "http://127.0.0.1:1502"
+
+
+@pytest.mark.parametrize(
+    "env,campo",
+    [
+        ({"ENJAMBRE_BROKER_URL": "ftp://x"}, "ENJAMBRE_BROKER_URL"),
+        ({"ENJAMBRE_BROKER_URL": "http://"}, "ENJAMBRE_BROKER_URL"),
+        ({"ENJAMBRE_BROKER_URL": "sin-esquema"}, "ENJAMBRE_BROKER_URL"),
+        ({"ENJAMBRE_ENTREGA": "otro"}, "ENJAMBRE_ENTREGA"),
+        ({"ENJAMBRE_HTTP_TIMEOUT": "abc"}, "ENJAMBRE_HTTP_TIMEOUT"),
+        ({"ENJAMBRE_HTTP_TIMEOUT": "0"}, "ENJAMBRE_HTTP_TIMEOUT"),
+        ({"ENJAMBRE_HTTP_TIMEOUT": "-1"}, "ENJAMBRE_HTTP_TIMEOUT"),
+        ({"ENJAMBRE_HTTP_TIMEOUT": "inf"}, "ENJAMBRE_HTTP_TIMEOUT"),
+        ({"ENJAMBRE_HTTP_TIMEOUT": "nan"}, "ENJAMBRE_HTTP_TIMEOUT"),
+    ],
+)
+def test_invalidos_fallan_nombrando_la_clave(env, campo):
+    with pytest.raises(ConfigError, match=campo):
+        load_config(env)

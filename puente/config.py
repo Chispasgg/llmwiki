@@ -1,0 +1,72 @@
+"""Configuración del puente, leída del entorno al arrancar.
+
+Es configuración por sesión (la fija el alias de arranque de cada agente), de ahí que
+el entorno sea su sitio. No hay secretos: el broker no tiene autenticación.
+
+Claves:
+  ENJAMBRE_BROKER_URL    Base del broker (http/https). Por defecto http://127.0.0.1:1502.
+  ENJAMBRE_NOMBRE        Nombre de sesión del agente. Sin valor por defecto.
+  ENJAMBRE_ENTREGA       Modo de entrega: 'canal' o 'escucha'. Por defecto 'escucha'.
+                         (Lo usan los modos de entrega; las herramientas no lo leen.)
+  ENJAMBRE_CANAL         Canal por defecto. Opcional.
+  ENJAMBRE_HTTP_TIMEOUT  Timeout (s) de las peticiones HTTP al broker. Por defecto 10.
+"""
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+ENTREGAS = ("canal", "escucha")
+
+_DEFAULT_BROKER_URL = "http://127.0.0.1:1502"
+_DEFAULT_ENTREGA = "escucha"
+_DEFAULT_HTTP_TIMEOUT = "10"
+
+
+class ConfigError(ValueError):
+    """Configuración inválida: el puente no arranca."""
+
+
+@dataclass(frozen=True)
+class PuenteConfig:
+    broker_url: str
+    nombre: str | None
+    entrega: str
+    canal: str | None
+    http_timeout: float
+
+
+def _vacio_a_none(valor: str | None) -> str | None:
+    valor = (valor or "").strip()
+    return valor or None
+
+
+def load_config(env: Mapping[str, str]) -> PuenteConfig:
+    """Lee y valida la configuración; falla rápido ante valores inválidos."""
+    broker_url = (env.get("ENJAMBRE_BROKER_URL") or _DEFAULT_BROKER_URL).strip()
+    partes = urlsplit(broker_url)
+    if partes.scheme not in ("http", "https") or not partes.netloc:
+        raise ConfigError(f"ENJAMBRE_BROKER_URL no es una URL http(s): {broker_url!r}")
+
+    entrega = (env.get("ENJAMBRE_ENTREGA") or _DEFAULT_ENTREGA).strip()
+    if entrega not in ENTREGAS:
+        raise ConfigError(
+            f"ENJAMBRE_ENTREGA debe ser uno de {', '.join(ENTREGAS)}: {entrega!r}"
+        )
+
+    bruto = (env.get("ENJAMBRE_HTTP_TIMEOUT") or _DEFAULT_HTTP_TIMEOUT).strip()
+    try:
+        timeout = float(bruto)
+    except ValueError:
+        raise ConfigError(f"ENJAMBRE_HTTP_TIMEOUT no es un número: {bruto!r}") from None
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ConfigError("ENJAMBRE_HTTP_TIMEOUT debe ser finito y mayor que 0")
+
+    return PuenteConfig(
+        broker_url=broker_url.rstrip("/"),
+        nombre=_vacio_a_none(env.get("ENJAMBRE_NOMBRE")),
+        entrega=entrega,
+        canal=_vacio_a_none(env.get("ENJAMBRE_CANAL")),
+        http_timeout=timeout,
+    )
