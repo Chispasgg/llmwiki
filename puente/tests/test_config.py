@@ -66,3 +66,14 @@ def test_el_error_de_url_no_reproduce_el_valor(url):
     mensaje = str(exc.value)
     assert "ENJAMBRE_BROKER_URL" in mensaje
     assert "clave-secreta" not in mensaje and url not in mensaje
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://usuario:clave-secreta@[::1", "http://usuario:clave-secreta@[no-ip]:80"],
+)
+def test_url_que_hace_fallar_el_parseo_no_filtra_el_valor(url):
+    with pytest.raises(ConfigError) as exc:
+        load_config({"ENJAMBRE_BROKER_URL": url})
+    assert "clave-secreta" not in str(exc.value)
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__

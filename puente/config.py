@@ -46,11 +46,17 @@ def _vacio_a_none(valor: str | None) -> str | None:
 def load_config(env: Mapping[str, str]) -> PuenteConfig:
     """Lee y valida la configuración; falla rápido ante valores inválidos."""
     broker_url = (env.get("ENJAMBRE_BROKER_URL") or _DEFAULT_BROKER_URL).strip()
-    partes = urlsplit(broker_url)
-    if partes.scheme not in ("http", "https") or not partes.netloc:
+    try:
+        partes = urlsplit(broker_url)
+        valida = partes.scheme in ("http", "https") and bool(partes.netloc)
+    except ValueError:  # su mensaje puede incluir el netloc (con credenciales)
+        valida = False
+    if not valida:
         # No se reproduce el valor: una URL con credenciales pegada por error acabaría
         # en stderr.
-        raise ConfigError("ENJAMBRE_BROKER_URL debe ser una URL http(s) con host")
+        raise ConfigError(
+            "ENJAMBRE_BROKER_URL debe ser una URL http(s) con host"
+        ) from None
 
     entrega = (env.get("ENJAMBRE_ENTREGA") or _DEFAULT_ENTREGA).strip()
     if entrega not in ENTREGAS:

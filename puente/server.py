@@ -4,6 +4,7 @@ Mantiene en memoria el estado de la sesión (canal y nombre efectivo tras `unirs
 para que enviar/acusar/responder usen «mi nombre» y el canal actual por defecto.
 """
 
+import asyncio
 import logging
 import os
 from dataclasses import dataclass
@@ -26,6 +27,9 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
     """Construye el servidor con el broker inyectado (frontera I/O)."""
     mcp = FastMCP("enjambre")
     sesion = Sesion()
+    # Serializa unirse/salir: sin él, dos llamadas concurrentes pasarían las
+    # comprobaciones antes de que el broker responda a la primera y se pisarían.
+    lock = asyncio.Lock()
 
     def membresia(canal: str | None = None) -> tuple[str, str]:
         """(canal, nombre) de la única membresía de la sesión.
@@ -36,9 +40,10 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
         """
         if not sesion.canal or not sesion.nombre:
             raise ValueError("Aún no te has unido a ningún canal: usa `unirse` primero")
-        if canal and canal.strip() != sesion.canal:
+        canal = (canal or "").strip()  # en blanco = usar el de la sesión
+        if canal and canal != sesion.canal:
             raise ValueError(
-                f"Estás unido a '{sesion.canal}', no a '{canal.strip()}': "
+                f"Estás unido a '{sesion.canal}', no a '{canal}': "
                 "usa `salir` y luego `unirse` para cambiar de canal"
             )
         return sesion.canal, sesion.nombre
@@ -61,7 +66,7 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
         """Te une a un canal existente con tu nombre de sesión.
 
         Solo puedes estar en un canal a la vez: para cambiar, usa `salir` antes.
-        Volver a unirte al mismo canal es inocuo. `canal` es opcional si el puente
+        Volver a unirte al mismo canal es inocuo: no cambia tu nombre. `canal` es opcional si el puente
         tiene ENJAMBRE_CANAL; `nombre` lo es si tiene ENJAMBRE_NOMBRE. Si ya hay
         alguien presente con ese nombre, el broker te asigna un sufijo (`nombre-2`):
         el devuelto en `nombre_asignado` es el que debes considerar tuyo.
@@ -69,23 +74,31 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
         destino = (canal or "").strip() or config.canal
         if not destino:
             raise ValueError("Indica `canal` o define ENJAMBRE_CANAL")
-        # strip ANTES de la precedencia: un nombre de solo espacios cuenta como ausente.
-        elegido = (nombre or "").strip() or config.nombre
-        if not elegido:
-            raise ValueError("Indica `nombre` o define ENJAMBRE_NOMBRE")
-        if sesion.canal and sesion.canal != destino:
-            raise ValueError(f"Ya estás unido a '{sesion.canal}': usa `salir` primero")
-        asignado = await broker.unirse(destino, elegido)
-        sesion.canal, sesion.nombre = destino, asignado
-        return {"canal": destino, "nombre_asignado": asignado}
+        async with lock:
+            if sesion.canal == destino:
+                # Ya estás en este canal: llamar de nuevo al broker te vería presente y
+                # te asignaría otro nombre (`ana-2`), cambiando tu identidad.
+                return {"canal": sesion.canal, "nombre_asignado": sesion.nombre}
+            # strip ANTES de la precedencia: un nombre de solo espacios cuenta como ausente.
+            elegido = (nombre or "").strip() or config.nombre
+            if not elegido:
+                raise ValueError("Indica `nombre` o define ENJAMBRE_NOMBRE")
+            if sesion.canal:
+                raise ValueError(
+                    f"Ya estás unido a '{sesion.canal}': usa `salir` primero"
+                )
+            asignado = await broker.unirse(destino, elegido)
+            sesion.canal, sesion.nombre = destino, asignado
+            return {"canal": destino, "nombre_asignado": asignado}
 
     @mcp.tool()
     async def salir() -> dict:
         """Sale del canal al que estás unido."""
-        canal, nombre = membresia()
-        await broker.salir(canal, nombre)
-        sesion.canal = sesion.nombre = None
-        return {"canal": canal, "salido": True}
+        async with lock:
+            canal, nombre = membresia()
+            await broker.salir(canal, nombre)
+            sesion.canal = sesion.nombre = None
+            return {"canal": canal, "salido": True}
 
     @mcp.tool()
     async def enviar(para: str, body: str, canal: str | None = None) -> dict:

@@ -89,7 +89,10 @@ class BrokerClient:
             ) from None
 
     async def listar_canales(self) -> list[dict]:
-        return _exigir(await self._request("GET", "/channels"), list)
+        canales = _exigir(await self._request("GET", "/channels"), list)
+        for c in canales:
+            _exigir(c, dict, ("id", "name", "agentes"))
+        return canales
 
     async def crear_canal(self, name: str) -> dict:
         r = await self._request("POST", "/channels", json={"name": name})

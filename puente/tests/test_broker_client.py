@@ -233,3 +233,25 @@ async def test_acusar_acepta_acuse_id_nulo():
     }
     c, _ = _cliente(lambda r: httpx.Response(200, json=resp))
     assert (await c.acusar(ID, "bob"))["acuse_id"] is None
+
+
+@pytest.mark.parametrize(
+    "cuerpo",
+    [
+        [42],
+        ["proy"],
+        [None],
+        [{"id": "1", "name": "p", "agentes": []}, 7],
+        [{"name": "p"}],  # faltan claves
+    ],
+)
+async def test_listar_canales_valida_cada_elemento(cuerpo):
+    c, _ = _cliente(lambda r: httpx.Response(200, json=cuerpo))
+    with pytest.raises(BrokerError, match="inválida") as exc:
+        await c.listar_canales()
+    assert "42" not in str(exc.value)
+
+
+async def test_listar_canales_vacio_es_valido():
+    c, _ = _cliente(lambda r: httpx.Response(200, json=[]))
+    assert await c.listar_canales() == []

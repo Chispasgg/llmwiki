@@ -1,5 +1,6 @@
 """Herramientas MCP del puente con el broker simulado (httpx.MockTransport)."""
 
+import asyncio
 import json
 
 import httpx
@@ -18,6 +19,7 @@ class BrokerFalso:
         self.peticiones = []
         self.asignado = asignado
         self.fallar = False
+        self.fallar_leave = False
 
     def __call__(self, request: httpx.Request):
         cuerpo = json.loads(request.content) if request.content else None
@@ -27,6 +29,8 @@ class BrokerFalso:
             return httpx.Response(409, json={"detail": "conflicto"})
         if ruta.endswith("/join"):
             return httpx.Response(200, json={"nombre_asignado": self.asignado})
+        if ruta.endswith("/leave") and self.fallar_leave:
+            return httpx.Response(409, json={"detail": "conflicto"})
         if ruta.endswith("/leave"):
             return httpx.Response(204)
         if ruta.endswith("/ack"):
@@ -164,14 +168,17 @@ async def test_unirse_a_otro_canal_estando_unido_es_error_y_conserva_la_sesion()
     assert falso.peticiones[-1][2]["canal"] == "proy"  # la sesión sigue intacta
 
 
-async def test_volver_a_unirse_al_mismo_canal_es_idempotente_y_refresca_el_nombre():
+async def test_volver_a_unirse_al_mismo_canal_no_cambia_el_nombre_ni_llama_al_broker():
     srv, falso = _servidor(asignado="ana")
     await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
-    falso.asignado = "ana-2"
+    falso.asignado = "ana-2"  # si se llamara de nuevo, el broker te vería presente
     r = await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
-    assert r == {"canal": "proy", "nombre_asignado": "ana-2"}
+    assert r == {"canal": "proy", "nombre_asignado": "ana"}
+    r = await _llamar(srv, "unirse", {"canal": " proy "})  # sin nombre ni espacios
+    assert r == {"canal": "proy", "nombre_asignado": "ana"}
+    assert len([p for p in falso.peticiones if p[1].endswith("/join")]) == 1
     await _llamar(srv, "enviar", {"para": "bob", "body": "x"})
-    assert falso.peticiones[-1][2]["de"] == "ana-2"
+    assert falso.peticiones[-1][2]["de"] == "ana"
 
 
 async def test_tras_salir_se_puede_unir_a_otro_canal():
@@ -182,15 +189,41 @@ async def test_tras_salir_se_puede_unir_a_otro_canal():
     assert r["canal"] == "otro"
 
 
-async def test_unirse_fallido_no_pisa_la_membresia_existente():
+async def test_salir_rechazado_por_el_broker_conserva_la_membresia():
     srv, falso = _servidor()
     await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
-    falso.fallar = True
+    falso.fallar_leave = True
     with pytest.raises(Exception, match="Broker 409"):
-        await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
-    falso.fallar = False
+        await _llamar(srv, "salir")
+    falso.fallar_leave = False
     await _llamar(srv, "enviar", {"para": "bob", "body": "x"})
     assert falso.peticiones[-1][2]["de"] == "ana"
+
+
+# ── Serialización de unirse/salir ────────────────────────────────────────────
+
+
+async def test_unirse_concurrentes_no_se_pisan():
+    llamadas = []
+
+    async def lento(request: httpx.Request):
+        llamadas.append(json.loads(request.content)["canal"])
+        await asyncio.sleep(0.05)  # ventana en la que la 2ª pasaría las comprobaciones
+        return httpx.Response(200, json={"nombre_asignado": "ana"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lento), base_url="http://b")
+    srv = build_server(
+        load_config({"ENJAMBRE_NOMBRE": "ana"}), BrokerClient("http://b", 5, http)
+    )
+    resultados = await asyncio.gather(
+        _llamar(srv, "unirse", {"canal": "uno"}),
+        _llamar(srv, "unirse", {"canal": "otro"}),
+        return_exceptions=True,
+    )
+    exitos = [r for r in resultados if isinstance(r, dict)]
+    errores = [r for r in resultados if isinstance(r, Exception)]
+    assert len(exitos) == 1 and len(errores) == 1 and "salir" in str(errores[0])
+    assert llamadas == ["uno"]  # el broker solo vio una unión
 
 
 # ── ENJAMBRE_CANAL solo es el valor por defecto de `unirse` ──────────────────
@@ -321,3 +354,36 @@ async def test_error_del_broker_llega_al_agente_con_el_detail():
         await _llamar(srv, "unirse", {"canal": "proy"})
     with pytest.raises(Exception, match="unirse"):
         await _llamar(srv, "enviar", {"para": "zoe", "body": "x", "canal": "proy"})
+
+
+@pytest.mark.parametrize("herramienta", ["enviar", "responder"])
+@pytest.mark.parametrize("canal", ["", "   ", "\t"])
+async def test_canal_en_blanco_usa_el_de_la_sesion(herramienta, canal):
+    srv, falso = _servidor()
+    await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    args = {"para": "bob", "body": "x", "canal": canal}
+    if herramienta == "responder":
+        args["message_id"] = ID
+    await _llamar(srv, herramienta, args)
+    assert falso.peticiones[-1][2]["canal"] == "proy"
+
+
+async def test_salir_concurrentes_no_se_pisan():
+    salidas = []
+
+    async def lento(request: httpx.Request):
+        if request.url.path.endswith("/join"):
+            return httpx.Response(200, json={"nombre_asignado": "ana"})
+        salidas.append(1)
+        await asyncio.sleep(0.05)
+        return httpx.Response(204)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lento), base_url="http://b")
+    srv = build_server(load_config({}), BrokerClient("http://b", 5, http))
+    await _llamar(srv, "unirse", {"canal": "proy", "nombre": "ana"})
+    resultados = await asyncio.gather(
+        _llamar(srv, "salir"), _llamar(srv, "salir"), return_exceptions=True
+    )
+    assert len([r for r in resultados if isinstance(r, dict)]) == 1
+    assert len([r for r in resultados if isinstance(r, Exception)]) == 1
+    assert len(salidas) == 1  # el broker solo vio una salida
