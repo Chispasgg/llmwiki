@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, StrictStr
 
+from config import settings
 from services.broker import channels, messages
 from services.broker.channels import CanalNoEncontrado
 from services.broker.messages import MensajeNoEncontrado
@@ -26,39 +27,69 @@ HTTP_NO_CONTENT = 204
 # ── Guard LAN ────────────────────────────────────────────────────────────────
 
 
-def _es_lan(valor: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(valor.strip())
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+def _es_lan_ip(ip) -> bool:
     return ip.is_private or ip.is_loopback or ip.is_link_local
 
 
-def ips_del_request(request: Request) -> list[str]:
-    """Todas las IPs que declara el request: cadena X-Forwarded-For, X-Real-IP y peer."""
-    ips: list[str] = []
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        ips.extend(p.strip() for p in xff.split(","))
-    xri = request.headers.get("x-real-ip")
-    if xri:
-        ips.append(xri.strip())
-    if request.client:
-        ips.append(request.client.host)
-    return ips
+def _es_lan(valor: str) -> bool:
+    ip = _parse_ip(valor)
+    return ip is not None and _es_lan_ip(ip)
+
+
+def _redes_de_confianza() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    return [
+        ipaddress.ip_network(e, strict=False) for e in settings.BROKER_TRUSTED_PROXIES
+    ]
+
+
+def _parse_ip(valor: str):
+    try:
+        ip = ipaddress.ip_address(valor.strip())
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _en_redes(ip, redes) -> bool:
+    return any(ip.version == r.version and ip in r for r in redes)
+
+
+def cliente_efectivo(request: Request):
+    """IP del cliente real, o None si no se puede determinar con fiabilidad.
+
+    Las cabeceras de reenvío las controla el cliente, así que solo se leen si el peer
+    TCP directo es un proxy de confianza configurado; entonces el cliente es la IP
+    más a la derecha de X-Forwarded-For que no sea ella misma un proxy de confianza
+    (lo que añaden los proxies propios no es falsificable por el cliente).
+    """
+    if request.client is None:
+        return None
+    peer = _parse_ip(request.client.host)
+    if peer is None:
+        return None
+    redes = _redes_de_confianza()
+    if not _en_redes(peer, redes):
+        return peer
+    cadena = [
+        tok
+        for header in request.headers.getlist("x-forwarded-for")
+        for tok in header.split(",")
+    ]
+    for tok in reversed(cadena):
+        ip = _parse_ip(tok)
+        if ip is None:
+            return None  # entrada ilegible en la cadena: no se adivina
+        if not _en_redes(ip, redes):
+            return ip
+    return None
 
 
 async def solo_lan(request: Request) -> None:
-    """403 si alguna IP declarada no es privada/loopback/link-local, o si no hay ninguna.
-
-    Se exige que TODAS las IPs de la cadena sean de LAN (no solo la primera): la
-    primera entrada de X-Forwarded-For la controla el cliente, mientras que el
-    proxy añade al final la IP pública real, que así no se puede ocultar.
-    """
-    ips = ips_del_request(request)
-    if not ips or not all(_es_lan(i) for i in ips):
+    """403 salvo que el cliente efectivo sea privado, loopback o link-local."""
+    ip = cliente_efectivo(request)
+    if ip is None or not _es_lan_ip(ip):
         raise HTTPException(HTTP_FORBIDDEN, "Broker solo accesible desde la LAN")
 
 

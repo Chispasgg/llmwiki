@@ -1,7 +1,7 @@
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -47,7 +47,17 @@ class Settings(BaseSettings):
         100_000_000  # 100 MB — ficheros más grandes no se hashean
     )
 
-    @field_validator("ADMIN_USER_IDS", mode="before")
+    @field_validator("BROKER_TRUSTED_PROXIES", mode="after")
+    @classmethod
+    def _validate_trusted_proxies(cls, v):
+        # Falla al arrancar ante una entrada que no es IP/CIDR (no en cada request).
+        import ipaddress
+
+        for entry in v:
+            ipaddress.ip_network(entry, strict=False)
+        return v
+
+    @field_validator("ADMIN_USER_IDS", "BROKER_TRUSTED_PROXIES", mode="before")
     @classmethod
     def _parse_admin_ids(cls, v):
         # Soporta tanto JSON (["id1","id2"]) como CSV (id1,id2) en .env
@@ -89,6 +99,10 @@ class Settings(BaseSettings):
     BROKER_HEARTBEAT_SECONDS: int = 20  # periodo del latido SSE
     BROKER_MAX_BODY_BYTES: int = 65536  # tamaño máximo del cuerpo de un mensaje (64 KB)
     BROKER_SWEEP_INTERVAL_SECONDS: int = 60  # periodo del barrido de caducidad/limpieza
+    # IPs/CIDR de proxies inversos de confianza (JSON o CSV). Solo si el peer TCP está
+    # aquí se leen X-Forwarded-For para obtener el cliente real; vacío = nunca.
+    # NoDecode: sin él pydantic-settings exige JSON en el entorno y rechaza CSV/vacío.
+    BROKER_TRUSTED_PROXIES: Annotated[list[str], NoDecode] = []
 
     # Proveedor de generación de chat (vacío = chat deshabilitado).
     # Valores esperados: "" | "ollama" | "openai"

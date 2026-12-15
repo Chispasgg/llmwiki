@@ -69,21 +69,96 @@ async def test_guard_deniega_sin_ip(lista_vacia):
         assert (await c.get("/v1/broker/channels")).status_code == 403
 
 
-async def test_guard_deniega_ip_publica_detras_de_proxy(lista_vacia):
-    # Peer privado (gateway/nginx) pero el cliente real es público.
-    for h in (
-        {"x-forwarded-for": "8.8.8.8"},
-        {"x-real-ip": "8.8.8.8"},
-        # Cliente que falsea una IP privada al principio: el proxy añade la real al final.
-        {"x-forwarded-for": "10.0.0.5, 8.8.8.8"},
-    ):
-        async with _client(headers=h) as c:
-            assert (await c.get("/v1/broker/channels")).status_code == 403, h
+PROXY = "172.18.0.2"
 
 
-async def test_guard_permite_cadena_proxy_toda_lan(lista_vacia):
-    async with _client(headers={"x-forwarded-for": "192.168.1.9, 172.18.0.2"}) as c:
-        assert (await c.get("/v1/broker/channels")).status_code == 200
+@pytest.fixture
+def proxy_de_confianza(monkeypatch):
+    monkeypatch.setattr(broker_routes.settings, "BROKER_TRUSTED_PROXIES", [PROXY])
+
+
+async def _status(peer, headers=None):
+    async with _client(peer, headers) as c:
+        return (await c.get("/v1/broker/channels")).status_code
+
+
+async def test_peer_no_confiable_ignora_cabeceras_falsificadas(lista_vacia):
+    # Sin proxies de confianza (por defecto) decide solo el peer directo.
+    falsas = [
+        {"x-forwarded-for": "10.0.0.5"},
+        {"x-real-ip": "10.0.0.5"},
+        [("x-forwarded-for", "10.0.0.5"), ("x-forwarded-for", "192.168.1.1")],
+    ]
+    for h in falsas:
+        assert await _status(("8.8.8.8", 1), h) == 403, h
+    # Y al revés: cabeceras públicas no bloquean a un peer LAN que no es proxy.
+    assert await _status(("192.168.1.9", 1), {"x-forwarded-for": "8.8.8.8"}) == 200
+
+
+async def test_peer_no_confiable_distinto_del_proxy_configurado(
+    lista_vacia, proxy_de_confianza
+):
+    # Hay un proxy de confianza, pero este peer no es él: XFF se ignora.
+    assert await _status(("192.168.1.9", 1), {"x-forwarded-for": "8.8.8.8"}) == 200
+    assert await _status(("8.8.8.8", 1), {"x-forwarded-for": "192.168.1.9"}) == 403
+
+
+async def test_proxy_de_confianza_cliente_lan_pasa(lista_vacia, proxy_de_confianza):
+    assert await _status((PROXY, 1), {"x-forwarded-for": "192.168.1.9"}) == 200
+
+
+async def test_proxy_de_confianza_cliente_publico_403(lista_vacia, proxy_de_confianza):
+    assert await _status((PROXY, 1), {"x-forwarded-for": "8.8.8.8"}) == 403
+
+
+async def test_proxy_de_confianza_sin_xff_403(lista_vacia, proxy_de_confianza):
+    assert await _status((PROXY, 1)) == 403
+    assert await _status((PROXY, 1), {"x-real-ip": "192.168.1.9"}) == 403
+
+
+async def test_proxy_de_confianza_toma_la_ip_mas_a_la_derecha_no_confiable(
+    lista_vacia, monkeypatch
+):
+    monkeypatch.setattr(
+        broker_routes.settings, "BROKER_TRUSTED_PROXIES", [PROXY, "172.19.0.0/16"]
+    )
+    # El cliente falsea una IP LAN a la izquierda; el proxy añadió la real (pública).
+    assert (
+        await _status(
+            (PROXY, 1), {"x-forwarded-for": "192.168.1.9, 8.8.8.8, 172.19.0.5"}
+        )
+        == 403
+    )
+    assert (
+        await _status(
+            (PROXY, 1), {"x-forwarded-for": "8.8.8.8, 192.168.1.9, 172.19.0.5"}
+        )
+        == 200
+    )
+
+
+async def test_xff_multiples_instancias_se_unen(lista_vacia, proxy_de_confianza):
+    # La instancia del cliente (primera) y la añadida por el proxy (última) cuentan.
+    publico_al_final = [
+        ("x-forwarded-for", "192.168.1.9"),
+        ("x-forwarded-for", "8.8.8.8"),
+    ]
+    lan_al_final = [("x-forwarded-for", "8.8.8.8"), ("x-forwarded-for", "192.168.1.9")]
+    assert await _status((PROXY, 1), publico_al_final) == 403
+    assert await _status((PROXY, 1), lan_al_final) == 200
+
+
+async def test_proxy_de_confianza_cadena_ilegible_403(lista_vacia, proxy_de_confianza):
+    assert await _status((PROXY, 1), {"x-forwarded-for": "192.168.1.9, basura"}) == 403
+
+
+async def test_proxy_de_confianza_cidr_e_ipv6(lista_vacia, monkeypatch):
+    monkeypatch.setattr(
+        broker_routes.settings, "BROKER_TRUSTED_PROXIES", ["10.0.0.0/8", "fd00::/8"]
+    )
+    assert await _status(("10.9.9.9", 1), {"x-forwarded-for": "192.168.1.9"}) == 200
+    assert await _status(("fd00::1", 1), {"x-forwarded-for": "192.168.1.9"}) == 200
+    assert await _status(("10.9.9.9", 1), {"x-forwarded-for": "2001:4860:4860::8888"}) == 403
 
 
 async def test_guard_cubre_todos_los_endpoints():
@@ -258,3 +333,37 @@ async def test_stream_last_event_id_invalido_422(monkeypatch):
     async with _client(headers={"last-event-id": "basura"}) as c:
         r = await c.get("/v1/broker/stream", params={"canal": "p", "agente": "a"})
     assert r.status_code == 422
+
+
+# ── Config BROKER_TRUSTED_PROXIES ────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "valor,esperado",
+    [
+        ("", []),
+        ("10.0.0.1/32", ["10.0.0.1/32"]),
+        ("10.0.0.1, 172.18.0.0/16", ["10.0.0.1", "172.18.0.0/16"]),
+        ('["10.0.0.0/8","172.18.0.2"]', ["10.0.0.0/8", "172.18.0.2"]),
+    ],
+)
+def test_config_trusted_proxies_json_csv_y_vacio(monkeypatch, valor, esperado):
+    from config import Settings
+
+    monkeypatch.setenv("BROKER_TRUSTED_PROXIES", valor)
+    assert Settings().BROKER_TRUSTED_PROXIES == esperado
+
+
+def test_config_trusted_proxies_por_defecto_vacio(monkeypatch):
+    from config import Settings
+
+    monkeypatch.delenv("BROKER_TRUSTED_PROXIES", raising=False)
+    assert Settings(_env_file=None).BROKER_TRUSTED_PROXIES == []
+
+
+def test_config_trusted_proxies_invalido_falla_al_arrancar(monkeypatch):
+    from config import Settings
+
+    monkeypatch.setenv("BROKER_TRUSTED_PROXIES", "no-es-ip")
+    with pytest.raises(ValueError):
+        Settings()
