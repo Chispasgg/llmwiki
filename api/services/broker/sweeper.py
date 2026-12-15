@@ -35,37 +35,47 @@ async def barrer(pool) -> dict:
     """Un pase: borra mensajes caducados y luego canales abandonados (con sus
     agentes y mensajes por ON DELETE CASCADE). Devuelve los contadores."""
     cfg = await get_settings(pool)
-
     async with pool.acquire() as conn:
         async with conn.transaction():
-            caducados = _rows(
-                await conn.execute(
-                    "DELETE FROM broker_messages WHERE expires_at <= statement_timestamp()"
-                )
-            )
-            # Primero se bloquean los canales candidatos (los que una unión está
-            # tocando se saltan) y después se evalúa el predicado completo con una
-            # instantánea nueva: una unión concurrente (`unirse` bloquea el canal) no
-            # puede colar un agente entre la decisión y el borrado.
-            candidatos = await conn.fetch(
-                """
-                SELECT id FROM broker_channels c
-                WHERE c.created_at <= statement_timestamp() - ($1::int * interval '1 second')
-                FOR UPDATE SKIP LOCKED
-                """,  # noqa: S608
-                cfg.channel_cleanup_seconds,
-            )
-            eliminados = _rows(
-                await conn.execute(
-                    f"""
-                    DELETE FROM broker_channels c
-                    WHERE c.id = ANY($3::uuid[]) AND {_ABANDONADO_SQL}
-                    """,  # noqa: S608 (fragmento SQL fijo, valores parametrizados)
-                    cfg.channel_cleanup_seconds,
-                    cfg.presence_timeout_seconds,
-                    [r["id"] for r in candidatos],
-                )
-            )
+            # Referencia temporal común para la caducidad de mensajes.
+            ahora = await conn.fetchval("SELECT statement_timestamp()")
+            return await _barrer_en(conn, cfg, ahora)
+
+
+async def _barrer_en(conn, cfg, ahora) -> dict:
+    """Cuerpo del barrido; `conn` ya está dentro de una transacción."""
+    caducados = _rows(
+        await conn.execute("DELETE FROM broker_messages WHERE expires_at <= $1", ahora)
+    )
+    # Se bloquean los canales candidatos (los que una unión está tocando se saltan) y
+    # TAMBIÉN sus agentes: el registro y el refresco de escucha del stream solo
+    # actualizan broker_agents, y sin este bloqueo podrían reactivar un canal justo
+    # cuando se decide borrarlo. Orden canal -> agentes, el mismo que `unirse`.
+    # Después el predicado completo se evalúa en una sentencia nueva (instantánea
+    # nueva) y ve toda actividad ya confirmada.
+    candidatos = await conn.fetch(
+        """
+        SELECT id FROM broker_channels c
+        WHERE c.created_at <= statement_timestamp() - ($1::int * interval '1 second')
+        FOR UPDATE SKIP LOCKED
+        """,  # noqa: S608
+        cfg.channel_cleanup_seconds,
+    )
+    ids = [r["id"] for r in candidatos]
+    await conn.execute(
+        "SELECT 1 FROM broker_agents WHERE channel_id = ANY($1::uuid[]) FOR UPDATE", ids
+    )
+    eliminados = _rows(
+        await conn.execute(
+            f"""
+            DELETE FROM broker_channels c
+            WHERE c.id = ANY($3::uuid[]) AND {_ABANDONADO_SQL}
+            """,  # noqa: S608 (fragmento SQL fijo, valores parametrizados)
+            cfg.channel_cleanup_seconds,
+            cfg.presence_timeout_seconds,
+            ids,
+        )
+    )
     return {"mensajes_caducados": caducados, "canales_eliminados": eliminados}
 
 

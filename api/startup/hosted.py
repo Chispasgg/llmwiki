@@ -82,7 +82,13 @@ async def hosted_lifespan(app: FastAPI):
 
         embedding_task = asyncio.create_task(_embedding_loop())
 
+    from services.latex_templates import sync_latex_templates
+
+    await sync_latex_templates(pool, settings.LATEX_TEMPLATES_DIR)
+
     # Barrido del broker (caducidad de mensajes y limpieza de canales); 0 lo desactiva.
+    # Se crea justo antes del yield, tras todo el código de arranque que puede fallar:
+    # si el arranque lanza, el lifespan no llega al shutdown y la tarea quedaría viva.
     sweep_task = None
     if settings.BROKER_SWEEP_INTERVAL_SECONDS > 0:
         from services.broker.sweeper import sweep_loop
@@ -90,10 +96,6 @@ async def hosted_lifespan(app: FastAPI):
         sweep_task = asyncio.create_task(
             sweep_loop(pool, settings.BROKER_SWEEP_INTERVAL_SECONDS)
         )
-
-    from services.latex_templates import sync_latex_templates
-
-    await sync_latex_templates(pool, settings.LATEX_TEMPLATES_DIR)
 
     logger.info(
         "Hosted mode started — auth: cookie-session, storage: ServerStorageService (T9)"

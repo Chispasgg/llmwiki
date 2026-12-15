@@ -12,7 +12,8 @@ from pathlib import Path
 import asyncpg
 import pytest
 from services.broker import channels, messages
-from services.broker.sweeper import barrer
+from services.broker.settings import get_settings
+from services.broker.sweeper import _barrer_en, barrer
 
 DB_URL = os.environ.get("BROKER_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
@@ -203,3 +204,46 @@ async def test_presencia_protege_aunque_el_cleanup_sea_menor_que_el_timeout(pool
         "UPDATE broker_settings SET presence_timeout_seconds = 60"
     )  # ahora expirado
     assert (await barrer(pool))["canales_eliminados"] == 1
+
+
+async def test_caducidad_en_el_limite_exacto(pool):
+    # Referencia temporal común: expires_at == ahora cuenta como caducado (<=),
+    # un microsegundo más tarde sigue vivo.
+    from datetime import timedelta
+
+    await _canal(pool, "proy")
+    ahora = await pool.fetchval("SELECT statement_timestamp()")
+    ids = {}
+    for etiqueta, delta in (("antes", -1), ("justo", 0), ("despues", 1)):
+        mid = await messages.enviar(pool, "proy", "ana", "bob", etiqueta)
+        await pool.execute(
+            "UPDATE broker_messages SET expires_at = $2 WHERE id = $1",
+            mid,
+            ahora + timedelta(microseconds=delta),
+        )
+        ids[etiqueta] = mid
+    cfg = await get_settings(pool)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            res = await _barrer_en(conn, cfg, ahora)
+    assert res["mensajes_caducados"] == 2
+    vivos = {r["id"] for r in await pool.fetch("SELECT id FROM broker_messages")}
+    assert vivos == {ids["despues"]}
+
+
+async def test_actualizacion_de_escucha_concurrente_serializa_con_el_barrido(pool):
+    # Un refresco de escucha (UPDATE de broker_agents) sin confirmar sobre un canal
+    # candidato: el barrido debe esperar a que se confirme y ver al agente presente,
+    # en vez de decidir sobre una foto antigua y borrar el canal.
+    await _canal(pool, "proy", agentes=("ana",))
+    await _envejecer_canal(pool, "proy", "3 days")
+    async with pool.acquire() as escucha:
+        tx = escucha.transaction()
+        await tx.start()
+        await escucha.execute("UPDATE broker_agents SET last_listen_at = now()")
+        barrido = asyncio.create_task(barrer(pool))
+        await asyncio.sleep(0.5)  # el barrido llega a bloquear a los agentes
+        assert not barrido.done()  # esperando al bloqueo de la fila del agente
+        await tx.commit()
+    res = await asyncio.wait_for(barrido, 5)
+    assert res["canales_eliminados"] == 0 and await _existe(pool, "proy")
