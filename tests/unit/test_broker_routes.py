@@ -571,15 +571,10 @@ def test_config_pool_broker_valores_por_defecto(monkeypatch):
     [
         ({"BROKER_POOL_MAX_SIZE": "2", "BROKER_POOL_MIN_SIZE": "2"}, True),
         ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "0.5"}, True),
+        ({"BROKER_POOL_CLOSE_TIMEOUT": "0.5"}, True),
         ({"BROKER_POOL_MAX_SIZE": "1", "BROKER_POOL_MIN_SIZE": "0"}, False),
         ({"BROKER_POOL_MAX_SIZE": "5", "BROKER_POOL_MIN_SIZE": "6"}, False),
         ({"BROKER_POOL_MIN_SIZE": "-1"}, False),
-        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "0"}, False),
-        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "-1"}, False),
-        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "inf"}, False),
-        ({"BROKER_STREAM_ACQUIRE_TIMEOUT": "nan"}, False),
-        ({"BROKER_POOL_CLOSE_TIMEOUT": "0"}, False),
-        ({"BROKER_POOL_CLOSE_TIMEOUT": "inf"}, False),
     ],
 )
 def test_config_pool_broker_validada(monkeypatch, env, ok):
@@ -588,6 +583,15 @@ def test_config_pool_broker_validada(monkeypatch, env, ok):
     else:
         with pytest.raises(ValueError):
             _settings(monkeypatch, env)
+
+
+@pytest.mark.parametrize("valor", ["0", "-1", "inf", "nan"])
+@pytest.mark.parametrize(
+    "campo", ["BROKER_STREAM_ACQUIRE_TIMEOUT", "BROKER_POOL_CLOSE_TIMEOUT"]
+)
+def test_config_timeouts_invalidos_fallan_nombrando_el_campo(monkeypatch, campo, valor):
+    with pytest.raises(ValueError, match=campo):
+        _settings(monkeypatch, {campo: valor})
 
 
 async def test_stream_rechaza_por_capacidad_antes_de_tocar_el_pool_principal(

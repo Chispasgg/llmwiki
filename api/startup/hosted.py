@@ -31,23 +31,24 @@ async def hosted_lifespan(app: FastAPI):
     # Ejecutar migraciones en arranque
     await run_migrations(settings.DATABASE_URL)
 
-    pool = await asyncpg.create_pool(settings.DATABASE_URL, min_size=2, max_size=10)
-    app.state.pool = pool
     # Cierre garantizado en toda ruta (fallo de arranque, excepción en el yield o cierre
     # normal), en orden inverso a la creación: primero el pool del broker, al final el
-    # principal, pase lo que pase con el dedicado.
+    # principal, pase lo que pase con el dedicado. Para cada pool: crear -> registrar su
+    # cierre -> publicarlo en app.state (así nada puede fallar entre creación y registro).
     async with AsyncExitStack() as stack:
+        pool = await asyncpg.create_pool(settings.DATABASE_URL, min_size=2, max_size=10)
         stack.push_async_callback(pool.close)
+        app.state.pool = pool
         # Pool dedicado a las escuchas SSE del broker: no compite con el de la wiki.
         broker_pool = await asyncpg.create_pool(
             settings.DATABASE_URL,
             min_size=settings.BROKER_POOL_MIN_SIZE,
             max_size=settings.BROKER_POOL_MAX_SIZE,
         )
-        app.state.broker_pool = broker_pool
         stack.push_async_callback(
             cerrar_pool_con_limite, broker_pool, settings.BROKER_POOL_CLOSE_TIMEOUT
         )
+        app.state.broker_pool = broker_pool
         app.state.mode = "hosted"
 
         auth_provider = CookieSessionAuthProvider(pool)
