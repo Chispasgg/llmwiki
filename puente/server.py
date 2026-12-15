@@ -9,9 +9,12 @@ import logging
 import os
 from dataclasses import dataclass
 
-from mcp.server.fastmcp import FastMCP
+import httpx
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.stdio import stdio_server
 
 from broker_client import BrokerClient
+from canal import CAPACIDAD_CANAL, INSTRUCCIONES_CANAL, EntregaCanal, crear_emisor
 from config import PuenteConfig, load_config
 
 logger = logging.getLogger("enjambre.puente")
@@ -23,9 +26,18 @@ class Sesion:
     nombre: str | None = None
 
 
-def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
-    """Construye el servidor con el broker inyectado (frontera I/O)."""
-    mcp = FastMCP("enjambre")
+def build_server(
+    config: PuenteConfig, broker: BrokerClient, entrega: EntregaCanal | None = None
+) -> FastMCP:
+    """Construye el servidor con el broker inyectado (frontera I/O).
+
+    `entrega` solo se usa en modo `canal` (ENJAMBRE_ENTREGA=canal), donde es
+    obligatoria; en modo `escucha` no se pasa y el servidor son solo las herramientas.
+    """
+    modo_canal = config.entrega == "canal"
+    if modo_canal and entrega is None:
+        raise ValueError("ENJAMBRE_ENTREGA=canal requiere una EntregaCanal")
+    mcp = FastMCP("enjambre", instructions=INSTRUCCIONES_CANAL if modo_canal else None)
     sesion = Sesion()
     # Serializa unirse/salir: sin él, dos llamadas concurrentes pasarían las
     # comprobaciones antes de que el broker responda a la primera y se pisarían.
@@ -62,7 +74,11 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
         return await broker.crear_canal(name)
 
     @mcp.tool()
-    async def unirse(canal: str | None = None, nombre: str | None = None) -> dict:
+    async def unirse(
+        canal: str | None = None,
+        nombre: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict:
         """Te une a un canal existente con tu nombre de sesión.
 
         Solo puedes estar en un canal a la vez: para cambiar, usa `salir` antes.
@@ -89,6 +105,9 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
                 )
             asignado = await broker.unirse(destino, elegido)
             sesion.canal, sesion.nombre = destino, asignado
+            if modo_canal and ctx is not None:
+                # La tarea de fondo emite por la sesión de esta conexión (ctx.session).
+                await entrega.iniciar(destino, asignado, crear_emisor(ctx))
             return {"canal": destino, "nombre_asignado": asignado}
 
     @mcp.tool()
@@ -98,6 +117,8 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
             canal, nombre = membresia()
             await broker.salir(canal, nombre)
             sesion.canal = sesion.nombre = None
+            if entrega is not None:
+                await entrega.detener()
             return {"canal": canal, "salido": True}
 
     @mcp.tool()
@@ -135,14 +156,49 @@ def build_server(config: PuenteConfig, broker: BrokerClient) -> FastMCP:
     return mcp
 
 
+def opciones_de_inicializacion(mcp: FastMCP, config: PuenteConfig):
+    """InitializationOptions; en modo canal declara `experimental['claude/channel']`."""
+    caps = CAPACIDAD_CANAL if config.entrega == "canal" else None
+    return mcp._mcp_server.create_initialization_options(experimental_capabilities=caps)
+
+
+async def ejecutar_canal(mcp: FastMCP, config: PuenteConfig) -> None:
+    """Como `FastMCP.run_stdio_async`, pero con la capacidad de canal declarada.
+
+    FastMCP fija las opciones de inicialización internamente y no permite añadir
+    capacidades experimentales, así que se repite su bucle stdio (3 líneas) usando el
+    servidor de bajo nivel (`_mcp_server`; la versión del SDK está fijada).
+    """
+    async with stdio_server() as (lectura, escritura):
+        await mcp._mcp_server.run(
+            lectura, escritura, opciones_de_inicializacion(mcp, config)
+        )
+
+
+async def _ejecutar(config: PuenteConfig) -> None:
+    http = httpx.AsyncClient(base_url=config.broker_url, timeout=config.http_timeout)
+    broker = BrokerClient(config.broker_url, config.http_timeout, http)
+    entrega = None
+    try:
+        if config.entrega == "canal":
+            entrega = EntregaCanal(
+                http, config.reconexion_segundos, config.stream_timeout
+            )
+            await ejecutar_canal(build_server(config, broker, entrega), config)
+        else:
+            await build_server(config, broker).run_stdio_async()
+    finally:
+        if entrega is not None:
+            await entrega.detener()
+        await http.aclose()
+
+
 def main() -> None:
     # stdout es el canal del protocolo MCP: los logs van a stderr.
     logging.basicConfig(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
     )
-    config = load_config(os.environ)
-    broker = BrokerClient(config.broker_url, config.http_timeout)
-    build_server(config, broker).run(transport="stdio")
+    asyncio.run(_ejecutar(load_config(os.environ)))
 
 
 if __name__ == "__main__":

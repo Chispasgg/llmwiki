@@ -18,7 +18,8 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import aclosing
 
 import httpx
 
@@ -59,18 +60,19 @@ def _detalle(resp: httpx.Response, cuerpo: bytes) -> str:
     return str(detalle) if detalle else (resp.reason_phrase or "error")
 
 
-async def esperar_mensaje(
+async def mensajes(
     client: httpx.AsyncClient,
     canal: str,
     agente: str,
     espera_reconexion: float,
     stream_timeout: float,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> dict:
-    """Devuelve el primer evento de datos del broker; reconecta mientras no llegue.
+) -> AsyncIterator[dict]:
+    """Genera cada evento de datos del broker; reconecta mientras el consumidor siga.
 
     No imprime nada (el silencio es estructural). Lanza `EscuchaError` ante un
-    rechazo irrecuperable del broker (4xx, 3xx).
+    rechazo irrecuperable del broker (4xx, 3xx). Lo comparten el modo `escucha`
+    (primer mensaje) y el modo `canal` (todos).
     """
     ultimo_id: str | None = None
     while True:
@@ -101,12 +103,32 @@ async def esperar_mensaje(
                     except ValueError:
                         datos = None
                     # Un `data:` que no es el JSON esperado se entrega tal cual.
-                    return datos if isinstance(datos, dict) else {"body": evento.data}
+                    yield datos if isinstance(datos, dict) else {"body": evento.data}
         except (httpx.TransportError, httpx.DecodingError, UnicodeDecodeError):
             # Caída transitoria (red, timeouts) o flujo ilegible (Content-Encoding
             # corrupto, bytes no UTF-8): se reconecta, sin traceback.
             pass
         await sleep(espera_reconexion)
+
+
+async def esperar_mensaje(
+    client: httpx.AsyncClient,
+    canal: str,
+    agente: str,
+    espera_reconexion: float,
+    stream_timeout: float,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> dict:
+    """Devuelve el primer evento de datos del broker (reconectando hasta que llegue)."""
+    # aclosing: al volver con el primer mensaje se cierra la conexión SSE de inmediato.
+    async with aclosing(
+        mensajes(client, canal, agente, espera_reconexion, stream_timeout, sleep)
+    ) as flujo:
+        async for mensaje in flujo:
+            return mensaje
+    raise AssertionError(
+        "el flujo de mensajes no termina por sí solo"
+    )  # pragma: no cover
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
