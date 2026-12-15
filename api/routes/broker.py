@@ -36,9 +36,27 @@ def _es_lan(valor: str) -> bool:
     return ip is not None and _es_lan_ip(ip)
 
 
+_MAPPED_V4_PREFIX = 96  # ::ffff:0:0/96 es el espacio IPv4-mapped
+
+
+def _normalizar_red(red):
+    """Lleva una red IPv4-mapped (::ffff:a.b.c.d/N, N >= 96) a su red IPv4, igual que
+    `_parse_ip` hace con las IPs: ambos lados deben compararse en forma canónica."""
+    if (
+        red.version == 6
+        and red.prefixlen >= _MAPPED_V4_PREFIX
+        and red.network_address.ipv4_mapped
+    ):
+        return ipaddress.ip_network(
+            f"{red.network_address.ipv4_mapped}/{red.prefixlen - _MAPPED_V4_PREFIX}"
+        )
+    return red
+
+
 def _redes_de_confianza() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     return [
-        ipaddress.ip_network(e, strict=False) for e in settings.BROKER_TRUSTED_PROXIES
+        _normalizar_red(ipaddress.ip_network(e, strict=False))
+        for e in settings.BROKER_TRUSTED_PROXIES
     ]
 
 

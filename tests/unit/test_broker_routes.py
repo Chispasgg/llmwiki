@@ -152,13 +152,78 @@ async def test_proxy_de_confianza_cadena_ilegible_403(lista_vacia, proxy_de_conf
     assert await _status((PROXY, 1), {"x-forwarded-for": "192.168.1.9, basura"}) == 403
 
 
+async def test_proxy_de_confianza_configurado_como_ipv4_mapped(
+    lista_vacia, monkeypatch
+):
+    for entrada in ("::ffff:10.0.0.0/104", "::ffff:10.0.0.5"):
+        monkeypatch.setattr(broker_routes.settings, "BROKER_TRUSTED_PROXIES", [entrada])
+        # Peer mapeado: se reconoce como proxy y se mira XFF (cliente público => 403).
+        assert (
+            await _status(("::ffff:10.0.0.5", 1), {"x-forwarded-for": "8.8.8.8"}) == 403
+        ), entrada
+        # Peer IPv4 normal contra red configurada en forma mapeada: también casa.
+        assert await _status(("10.0.0.5", 1), {"x-forwarded-for": "8.8.8.8"}) == 403, (
+            entrada
+        )
+        assert (
+            await _status(("::ffff:10.0.0.5", 1), {"x-forwarded-for": "192.168.1.9"})
+            == 200
+        ), entrada
+
+
+async def test_normalizar_red():
+    n = broker_routes._normalizar_red
+    ip_network = broker_routes.ipaddress.ip_network
+    assert n(ip_network("::ffff:10.0.0.0/104")) == ip_network("10.0.0.0/8")
+    assert n(ip_network("::ffff:10.0.0.5/128")) == ip_network("10.0.0.5/32")
+    assert n(ip_network("10.0.0.0/8")) == ip_network("10.0.0.0/8")
+    assert n(ip_network("fd00::/8")) == ip_network("fd00::/8")
+    # Más amplia que el espacio mapeado: no se convierte.
+    assert n(ip_network("::/80")) == ip_network("::/80")
+
+
+async def test_basura_a_la_derecha_del_cliente_efectivo_403(
+    lista_vacia, proxy_de_confianza
+):
+    # De derecha a izquierda: proxy de confianza (se salta), basura => 403
+    # antes de llegar a ningún cliente.
+    assert (
+        await _status((PROXY, 1), {"x-forwarded-for": f"192.168.1.9, basura, {PROXY}"})
+        == 403
+    )
+    assert (
+        await _status((PROXY, 1), {"x-forwarded-for": f"192.168.1.9, {PROXY}, basura"})
+        == 403
+    )
+
+
+async def test_basura_a_la_izquierda_del_cliente_efectivo_se_ignora(
+    lista_vacia, proxy_de_confianza
+):
+    # El cliente efectivo (10.0.0.5) es el más a la derecha no confiable: lo de su
+    # izquierda son afirmaciones del cliente y no se mira.
+    assert await _status((PROXY, 1), {"x-forwarded-for": "basura, 10.0.0.5"}) == 200
+    assert (
+        await _status((PROXY, 1), {"x-forwarded-for": f"basura, 10.0.0.5, {PROXY}"})
+        == 200
+    )
+    # Y un cliente público no se salva por tener basura a su izquierda.
+    assert (
+        await _status((PROXY, 1), {"x-forwarded-for": "10.0.0.5, basura, 8.8.8.8"})
+        == 403
+    )
+
+
 async def test_proxy_de_confianza_cidr_e_ipv6(lista_vacia, monkeypatch):
     monkeypatch.setattr(
         broker_routes.settings, "BROKER_TRUSTED_PROXIES", ["10.0.0.0/8", "fd00::/8"]
     )
     assert await _status(("10.9.9.9", 1), {"x-forwarded-for": "192.168.1.9"}) == 200
     assert await _status(("fd00::1", 1), {"x-forwarded-for": "192.168.1.9"}) == 200
-    assert await _status(("10.9.9.9", 1), {"x-forwarded-for": "2001:4860:4860::8888"}) == 403
+    assert (
+        await _status(("10.9.9.9", 1), {"x-forwarded-for": "2001:4860:4860::8888"})
+        == 403
+    )
 
 
 async def test_guard_cubre_todos_los_endpoints():
