@@ -87,8 +87,6 @@ async def hosted_lifespan(app: FastAPI):
     await sync_latex_templates(pool, settings.LATEX_TEMPLATES_DIR)
 
     # Barrido del broker (caducidad de mensajes y limpieza de canales); 0 lo desactiva.
-    # Se crea justo antes del yield, tras todo el código de arranque que puede fallar:
-    # si el arranque lanza, el lifespan no llega al shutdown y la tarea quedaría viva.
     sweep_task = None
     if settings.BROKER_SWEEP_INTERVAL_SECONDS > 0:
         from services.broker.sweeper import sweep_loop
@@ -97,36 +95,41 @@ async def hosted_lifespan(app: FastAPI):
             sweep_loop(pool, settings.BROKER_SWEEP_INTERVAL_SECONDS)
         )
 
-    logger.info(
-        "Hosted mode started — auth: cookie-session, storage: ServerStorageService (T9)"
-    )
-    yield
+    # try/finally: la tarea se cancela en toda ruta (fallo antes del yield, excepción al
+    # reanudarlo o cierre normal); un lifespan que sale por excepción no llegaría al
+    # código posterior al yield.
+    try:
+        logger.info(
+            "Hosted mode started — auth: cookie-session, storage: ServerStorageService (T9)"
+        )
+        yield
 
-    cleanup_task.cancel()
-    listener_task.cancel()
-    digest_task.cancel()
-    try:
-        await cleanup_task
-    except asyncio.CancelledError:
-        pass
-    try:
-        await listener_task
-    except asyncio.CancelledError:
-        pass
-    try:
-        await digest_task
-    except asyncio.CancelledError:
-        pass
-    if sweep_task is not None:
-        sweep_task.cancel()
+        cleanup_task.cancel()
+        listener_task.cancel()
+        digest_task.cancel()
         try:
-            await sweep_task
+            await cleanup_task
         except asyncio.CancelledError:
             pass
-    if embedding_task is not None:
-        embedding_task.cancel()
         try:
-            await embedding_task
+            await listener_task
         except asyncio.CancelledError:
             pass
+        try:
+            await digest_task
+        except asyncio.CancelledError:
+            pass
+        if embedding_task is not None:
+            embedding_task.cancel()
+            try:
+                await embedding_task
+            except asyncio.CancelledError:
+                pass
+    finally:
+        if sweep_task is not None:
+            sweep_task.cancel()
+            try:
+                await sweep_task
+            except asyncio.CancelledError:
+                pass
     await pool.close()
