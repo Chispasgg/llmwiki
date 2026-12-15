@@ -137,6 +137,7 @@ else:
     from routes.chat import router as chat_router
     from routes.buzon import router as buzon_router
     from routes.curation import router as curation_router
+    from routes.broker import router as broker_router
 
     app.include_router(users_router)
     app.include_router(api_keys_router)
@@ -160,3 +161,4 @@ else:
     app.include_router(chat_router)
     app.include_router(buzon_router)
     app.include_router(curation_router)
+    app.include_router(broker_router)

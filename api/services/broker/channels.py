@@ -162,3 +162,24 @@ async def salir(pool, channel_name: str, nombre: str) -> None:
         channel_name,
         nombre,
     )
+
+
+async def comprobar_miembro(pool, channel_name: str, nombre: str) -> None:
+    """Falla (CanalNoEncontrado / ValueError) si el canal no existe o el agente no
+    es miembro activo. Lo usa la ruta SSE para devolver el error HTTP antes de
+    abrir el flujo (después de enviar las cabeceras ya no se puede cambiar el estado)."""
+    channel_name = _validate_name(channel_name, "El nombre del canal")
+    nombre = _validate_name(nombre, "El nombre del agente")
+    channel = await pool.fetchrow(
+        "SELECT id FROM broker_channels WHERE name = $1", channel_name
+    )
+    if channel is None:
+        raise CanalNoEncontrado(f"El canal '{channel_name}' no existe")
+    row = await pool.fetchrow(
+        "SELECT 1 FROM broker_agents WHERE channel_id = $1 AND name = $2 "
+        "AND left_at IS NULL",
+        channel["id"],
+        nombre,
+    )
+    if row is None:
+        raise ValueError(f"El agente '{nombre}' no se ha unido al canal")
