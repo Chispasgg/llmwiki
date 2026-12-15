@@ -7,15 +7,18 @@ guard `solo_lan`, aplicado a todo el router. La lógica vive en services/broker/
 import ipaddress
 import uuid
 from contextlib import contextmanager
+from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, StrictStr
+from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 
 from config import settings
+from deps import require_superadmin
 from services.broker import channels, messages
 from services.broker.channels import CanalNoEncontrado
 from services.broker.messages import MensajeNoEncontrado
+from services.broker.settings import get_settings, update_settings
 from services.broker.stream import event_stream
 
 HTTP_NOT_FOUND = 404
@@ -249,3 +252,36 @@ async def stream(request: Request, canal: str, agente: str):
             "Connection": "keep-alive",
         },
     )
+
+
+# ── Administración de settings (superadmin, vía web: NO bajo el guard LAN) ───
+
+admin_router = APIRouter(
+    prefix="/v1/broker",
+    tags=["broker-admin"],
+    dependencies=[Depends(require_superadmin)],
+)
+
+
+class SettingsIn(_Body):
+    """Actualización parcial: solo se persisten los campos enviados."""
+
+    msg_expiry_seconds: StrictInt = None
+    channel_cleanup_seconds: StrictInt = None
+    presence_timeout_seconds: StrictInt = None
+    heartbeat_seconds: StrictInt = None
+    max_body_bytes: StrictInt = None
+
+
+@admin_router.get("/settings", summary="Settings del broker (valor efectivo)")
+async def leer_settings(request: Request):
+    return asdict(await get_settings(request.app.state.pool))
+
+
+@admin_router.put("/settings", summary="Actualizar settings del broker en caliente")
+async def actualizar_settings(body: SettingsIn, request: Request):
+    # Sin campos enviados devuelve el estado actual (update_settings no hace UPDATE).
+    campos = body.model_dump(exclude_unset=True)
+    with _http_errors():
+        nuevos = await update_settings(request.app.state.pool, **campos)
+    return asdict(nuevos)

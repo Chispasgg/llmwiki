@@ -165,3 +165,33 @@ async def test_comprobar_miembro(pool):
     await channels.salir(pool, "proy", "ana")
     with pytest.raises(ValueError):
         await channels.comprobar_miembro(pool, "proy", "ana")
+
+
+async def test_settings_hot_reload(pool):
+    # PUT persiste y el servicio usa el valor nuevo en la siguiente lectura (sin reinicio).
+    from deps import require_superadmin
+    from services.broker.settings import get_settings
+
+    app = FastAPI()
+    app.include_router(broker_routes.admin_router)
+    app.state.pool = pool
+    app.dependency_overrides[require_superadmin] = lambda: "sa"
+    transport = httpx.ASGITransport(app=app, client=("8.8.8.8", 1))
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        assert (await c.get(f"{B}/settings")).json()["heartbeat_seconds"] == 20
+        r = await c.put(
+            f"{B}/settings", json={"heartbeat_seconds": 7, "max_body_bytes": 123}
+        )
+        assert r.status_code == 200
+        assert (await get_settings(pool)).heartbeat_seconds == 7
+        assert (await get_settings(pool)).max_body_bytes == 123
+        assert (await get_settings(pool)).msg_expiry_seconds == 21600  # no tocado
+        assert (await c.get(f"{B}/settings")).json()["heartbeat_seconds"] == 7
+        assert (
+            await c.put(f"{B}/settings", json={"heartbeat_seconds": 0})
+        ).status_code == 422
+        assert (await get_settings(pool)).heartbeat_seconds == 7
+        updated = await pool.fetchval(
+            "SELECT updated_at > now() - interval '1 minute' FROM broker_settings"
+        )
+        assert updated
