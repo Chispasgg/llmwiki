@@ -86,3 +86,23 @@ INSERT INTO broker_settings (
     presence_timeout_seconds, heartbeat_seconds, max_body_bytes
 ) VALUES (1, 21600, 86400, 900, 20, 65536)
 ON CONFLICT (id) DO NOTHING;
+
+-- ── Notificación de mensajes nuevos ─────────────────────────────────────────
+-- Cada INSERT en broker_messages (mensaje, acuse o respuesta) emite un NOTIFY que
+-- despierta a las escuchas SSE de TODOS los workers del API. El payload solo lleva
+-- a quién va dirigido; el contenido se lee de la tabla. El canal 'broker_msg' debe
+-- coincidir con NOTIFY_CHANNEL en api/services/broker/stream.py.
+CREATE OR REPLACE FUNCTION broker_notify_message() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify(
+        'broker_msg',
+        json_build_object('channel_id', NEW.channel_id, 'to_agent', NEW.to_agent)::text
+    );
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_broker_messages_notify ON broker_messages;
+CREATE TRIGGER trg_broker_messages_notify
+    AFTER INSERT ON broker_messages
+    FOR EACH ROW EXECUTE FUNCTION broker_notify_message();
