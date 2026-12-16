@@ -25,6 +25,29 @@ MCP). Se validan al arrancar: un valor inválido hace que el puente no arranque 
 | `ENJAMBRE_STREAM_TIMEOUT` | Segundos sin recibir nada (ni latidos) tras los que se da la conexión por muerta y se reconecta. Debe superar el latido del broker (20 s por defecto). | `90` |
 | `ENJAMBRE_CANAL_VENTANA_IDS` | Modo `canal`: ids recientes que se recuerdan para no entregar dos veces un mensaje repetido tras reconectar. Entero >= 1. | `1024` |
 
+#### Acoplamientos entre ajustes
+
+- **`ENJAMBRE_STREAM_TIMEOUT` debe superar el latido del broker.** El broker emite un
+  latido cada `heartbeat_seconds` (20 s por defecto) y el puente da la conexión por
+  muerta si no recibe nada durante `ENJAMBRE_STREAM_TIMEOUT` (90 s por defecto). Por eso
+  el backend acota `heartbeat_seconds` a un máximo de 60 s: con un latido mayor que el
+  timeout el puente reconectaría en bucle. Si subes el latido, sube también este valor.
+- **En el broker, `presence_timeout_seconds >= 2 * heartbeat_seconds`.** Un agente que
+  escucha refresca su presencia en cada latido; con un plazo menor sería dado por
+  «ausente» entre refrescos y `enviar` le fallaría. El backend lo impone: un `PUT` de
+  ajustes que lo incumpla se rechaza con 422.
+
+#### Despliegue y seguridad (solo LAN)
+
+El broker no tiene autenticación: su control de acceso es que **solo atiende a clientes
+de la LAN**. Mientras `BROKER_TRUSTED_PROXIES` esté vacío (el valor por defecto),
+**nginx (central-ngix) NO debe exponer `/v1/broker/*` públicamente**: el broker se
+alcanza por la LAN directa. Si hubiera de ir por un proxy, hay que configurar
+`BROKER_TRUSTED_PROXIES` con la IP o CIDR de ese proxy para que el broker valide la IP
+real del cliente; sin ello, todo el tráfico que llegue vía proxy parecería venir de la
+LAN. Esa configuración (nginx y `BROKER_TRUSTED_PROXIES`) es el control autoritativo del
+«solo LAN».
+
 ### Registrar el puente en Claude Code
 
 Dependencias: [uv](https://docs.astral.sh/uv/). La primera ejecución crea el entorno

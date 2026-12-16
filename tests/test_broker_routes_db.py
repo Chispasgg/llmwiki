@@ -244,3 +244,23 @@ async def test_stream_503_con_pool_de_escuchas_lleno_y_endpoints_cortos_siguen(
                 assert (await c.get(f"{B}/channels")).status_code == 200
     finally:
         await bp.close()
+
+
+async def test_put_settings_con_invariante_cruzado_roto_es_422(pool):
+    from deps import require_superadmin
+
+    app = FastAPI()
+    app.include_router(broker_routes.admin_router)
+    app.state.pool = pool
+    app.dependency_overrides[require_superadmin] = lambda: "sa"
+    transport = httpx.ASGITransport(app=app, client=("8.8.8.8", 1))
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        r = await c.put(f"{B}/settings", json={"presence_timeout_seconds": 30})
+        assert r.status_code == 422 and "al menos el doble" in r.json()["detail"]
+        r = await c.put(f"{B}/settings", json={"heartbeat_seconds": 61})
+        assert r.status_code == 422
+        r = await c.put(
+            f"{B}/settings",
+            json={"heartbeat_seconds": 10, "presence_timeout_seconds": 20},
+        )
+        assert r.status_code == 200 and r.json()["presence_timeout_seconds"] == 20
