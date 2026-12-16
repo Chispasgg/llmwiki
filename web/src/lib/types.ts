@@ -233,3 +233,12 @@ export interface CuratorStatus {
   reviewed_wikis: number;
   curated_wikis: number;
 }
+
+/** Settings del broker de mensajería (GET/PUT /v1/broker/settings), valor efectivo. */
+export interface BrokerSettings {
+  msg_expiry_seconds: number;
+  channel_cleanup_seconds: number;
+  presence_timeout_seconds: number;
+  heartbeat_seconds: number;
+  max_body_bytes: number;
+}

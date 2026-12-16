@@ -1,7 +1,8 @@
-from typing import Literal
+import math
+from typing import Annotated, Literal
 
-from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -47,7 +48,34 @@ class Settings(BaseSettings):
         100_000_000  # 100 MB — ficheros más grandes no se hashean
     )
 
-    @field_validator("ADMIN_USER_IDS", mode="before")
+    @model_validator(mode="after")
+    def _validate_broker_pool(self):
+        # Fallo al arrancar: con MAX < 2 ninguna escucha podría tener conexión
+        # para sus consultas; con MIN > MAX asyncpg rechazaría el pool.
+        if self.BROKER_POOL_MAX_SIZE < 2:
+            raise ValueError("BROKER_POOL_MAX_SIZE debe ser >= 2")
+        # 0 daría 503 con capacidad libre; inf/NaN quitarían el límite de espera.
+        for name in ("BROKER_STREAM_ACQUIRE_TIMEOUT", "BROKER_POOL_CLOSE_TIMEOUT"):
+            value = getattr(self, name)
+            if not (math.isfinite(value) and value > 0):
+                raise ValueError(f"{name} debe ser finito y mayor que 0")
+        if not 0 <= self.BROKER_POOL_MIN_SIZE <= self.BROKER_POOL_MAX_SIZE:
+            raise ValueError(
+                "BROKER_POOL_MIN_SIZE debe estar entre 0 y BROKER_POOL_MAX_SIZE"
+            )
+        return self
+
+    @field_validator("BROKER_TRUSTED_PROXIES", mode="after")
+    @classmethod
+    def _validate_trusted_proxies(cls, v):
+        # Falla al arrancar ante una entrada que no es IP/CIDR (no en cada request).
+        import ipaddress
+
+        for entry in v:
+            ipaddress.ip_network(entry, strict=False)
+        return v
+
+    @field_validator("ADMIN_USER_IDS", "BROKER_TRUSTED_PROXIES", mode="before")
     @classmethod
     def _parse_admin_ids(cls, v):
         # Soporta tanto JSON (["id1","id2"]) como CSV (id1,id2) en .env
@@ -80,6 +108,29 @@ class Settings(BaseSettings):
     CURATOR_MODELS_TIMEOUT: float = (
         10.0  # seconds; timeout for live model-list requests
     )
+
+    # Broker de mensajería entre agentes. Los cinco primeros son los defaults de
+    # broker_settings (valor efectivo editable en caliente); el último es solo de arranque.
+    BROKER_MSG_EXPIRY_SECONDS: int = 21600  # caducidad de un mensaje sin acusar (6 h)
+    BROKER_CHANNEL_CLEANUP_SECONDS: int = 86400  # canal sin presentes (24 h)
+    BROKER_PRESENCE_TIMEOUT_SECONDS: int = 900  # sin escuchar => ausente (15 min)
+    BROKER_HEARTBEAT_SECONDS: int = 20  # periodo del latido SSE
+    BROKER_MAX_BODY_BYTES: int = 65536  # tamaño máximo del cuerpo de un mensaje (64 KB)
+    BROKER_SWEEP_INTERVAL_SECONDS: int = 60  # periodo del barrido de caducidad/limpieza
+    # Pool asyncpg dedicado a las escuchas SSE del broker (cada escucha retiene una
+    # conexión mientras dura): aísla al broker del pool principal de la wiki. Cada
+    # escucha necesita además una conexión libre para sus consultas, así que el
+    # máximo debe ser >= 2 y el nº de escuchas simultáneas es como mucho MAX - 1.
+    BROKER_POOL_MIN_SIZE: int = 1
+    BROKER_POOL_MAX_SIZE: int = 20
+    # Espera máxima (s) para conseguir conexión de escucha antes de responder 503.
+    BROKER_STREAM_ACQUIRE_TIMEOUT: float = 2.0
+    # Espera máxima (s) al cerrar el pool de escuchas al apagar; pasada, se termina a la fuerza.
+    BROKER_POOL_CLOSE_TIMEOUT: float = 5.0
+    # IPs/CIDR de proxies inversos de confianza (JSON o CSV). Solo si el peer TCP está
+    # aquí se leen X-Forwarded-For para obtener el cliente real; vacío = nunca.
+    # NoDecode: sin él pydantic-settings exige JSON en el entorno y rechaza CSV/vacío.
+    BROKER_TRUSTED_PROXIES: Annotated[list[str], NoDecode] = []
 
     # Proveedor de generación de chat (vacío = chat deshabilitado).
     # Valores esperados: "" | "ollama" | "openai"
