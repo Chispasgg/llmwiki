@@ -120,6 +120,12 @@ export default function AdminBrokerPage() {
 
       <section className="rounded-lg border p-4 space-y-4">
         <h2 className="text-base font-semibold">Ajustes en caliente</h2>
+        <p className="text-xs text-muted-foreground">
+          Algunos valores dependen entre sí y el servidor rechaza (422) las combinaciones
+          inválidas: el timeout de presencia debe ser al menos el doble del latido SSE, y
+          el latido no debe superar el timeout de stream del puente (90 s por defecto);
+          el máximo admitido para el latido es 60 s.
+        </p>
         {FIELDS.map(({ key, label, help }) => (
           <div key={key} className="space-y-1">
             <label className="text-sm font-medium" htmlFor={`broker-${key}`}>
